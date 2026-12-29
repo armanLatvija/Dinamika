@@ -1,0 +1,15 @@
+# Dependencies & build output
+node_modules/
+dist/
+
+# Logs & OS/editor files
+*.log
+.DS_Store
+Thumbs.db
+
+# Blender source/backup files (includes >100 MB files that exceed GitHub's limit)
+*.blend
+*.blend1
+
+# Duplicate root GLB exports (runtime model lives in public/models/dinamika_car_2.glb)
+/*.glb
