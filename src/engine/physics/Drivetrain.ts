@@ -12,6 +12,10 @@ export interface DrivetrainOutput {
   tcActive: boolean;
   absPerWheel: [boolean, boolean, boolean, boolean];
   tcFactor: number;
+  boostBar: number;
+  shiftCutActive: boolean;
+  downshiftBlipActive: boolean;
+  backfireIntensity: number;
 }
 
 const ENGINE_MAP_SCALE: Record<number, number> = {
@@ -36,6 +40,11 @@ export class DrivetrainSystem {
   private reverseHoldTimer = 0;
   private prevShiftUp = false;
   private prevShiftDown = false;
+  private boostBar = 0;
+  private prevThrottle = 0;
+  private backfireTimer = 0;
+  private backfirePeak = 0;
+  private backfirePhase = 0;
 
   reset(): void {
     this.gear = 1;
@@ -47,6 +56,11 @@ export class DrivetrainSystem {
     this.reverseHoldTimer = 0;
     this.prevShiftUp = false;
     this.prevShiftDown = false;
+    this.boostBar = 0;
+    this.prevThrottle = 0;
+    this.backfireTimer = 0;
+    this.backfirePeak = 0;
+    this.backfirePhase = 0;
   }
 
   /**
@@ -64,18 +78,23 @@ export class DrivetrainSystem {
     let brake = clamp(input.brake, 0, 1);
     const handbrake = clamp(input.handbrake, 0, 1);
 
-    // Auto-reverse engagement when holding brake near standstill (or swap throttle/brake in Reverse)
+    // Auto-reverse engagement near standstill & clean 1st <-> Reverse handoff
     if (this.gear === -1) {
-      if (input.throttle > 0.12 && vehicleForwardSpeedMs > -0.8) {
+      if (input.throttle > 0.12 && vehicleForwardSpeedMs > -0.35) {
         this.gear = 1;
         this.reverseHoldTimer = 0;
       } else {
         throttle = clamp(input.brake, 0, 1);
         brake = clamp(input.throttle, 0, 1);
       }
-    } else if (input.brake > 0.25 && input.throttle < 0.05 && vehicleForwardSpeedMs < 0.6) {
+    } else if (
+      input.brake > 0.25 &&
+      input.throttle < 0.05 &&
+      vehicleForwardSpeedMs < 0.45 &&
+      vehicleForwardSpeedMs > -1.5
+    ) {
       this.reverseHoldTimer += dt;
-      if (this.reverseHoldTimer > 0.2) {
+      if (this.reverseHoldTimer > 0.18) {
         this.gear = -1;
         this.reverseHoldTimer = 0;
         throttle = clamp(input.brake, 0, 1);
@@ -85,18 +104,26 @@ export class DrivetrainSystem {
       this.reverseHoldTimer = 0;
     }
 
-    // Manual shift pulses
+    // Manual shift pulses (also allow 1 -> R at low speed)
     const shiftUpEdge = Boolean(input.shiftUp && !this.prevShiftUp);
     const shiftDownEdge = Boolean(input.shiftDown && !this.prevShiftDown);
     this.prevShiftUp = Boolean(input.shiftUp);
     this.prevShiftDown = Boolean(input.shiftDown);
 
+    let upshiftTriggered = false;
+    let downshiftTriggered = false;
+
     if (shiftUpEdge && this.gear < 6 && this.shiftCutTimer <= 0) {
       this.gear = (this.gear === -1 ? 1 : this.gear + 1) as -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6;
       this.shiftCutTimer = BMW_M4_GT3_SPEC.shiftCutTimeSec;
+      upshiftTriggered = true;
     } else if (shiftDownEdge && this.gear > 1) {
       this.gear = (this.gear - 1) as 1 | 2 | 3 | 4 | 5 | 6;
       this.blipTimer = 0.08;
+      downshiftTriggered = true;
+    } else if (shiftDownEdge && this.gear === 1 && vehicleForwardSpeedMs < 1.0) {
+      this.gear = -1;
+      this.reverseHoldTimer = 0;
     }
 
     const gearRatio =
@@ -105,9 +132,13 @@ export class DrivetrainSystem {
         : BMW_M4_GT3_SPEC.gearRatios[this.gear] ?? 0;
     const totalRatio = Math.abs(gearRatio) * params.finalDrive;
 
-    // Average rear wheel angular speed drives engine RPM through clutch
+    // Average rear wheel angular speed drives engine RPM through clutch ONLY when wheel direction matches gear
+    // (prevents engine screaming to redline when rolling backward in 1st gear!)
     const avgRearOmega = (this.wheelOmegas[2] + this.wheelOmegas[3]) * 0.5;
-    const wheelDrivenRpm = (Math.abs(avgRearOmega) * totalRatio * 60) / (2 * Math.PI);
+    const sameDirectionSpin = avgRearOmega * gearRatio > 0;
+    const wheelDrivenRpm = sameDirectionSpin
+      ? (Math.abs(avgRearOmega) * totalRatio * 60) / (2 * Math.PI)
+      : 0;
     const clutchFreeRpm = BMW_M4_GT3_SPEC.idleRpm + throttle * 2400;
     const targetRpm = clamp(
       Math.max(wheelDrivenRpm, clutchFreeRpm, this.blipTimer > 0 ? this.rpm + 1100 : 0),
@@ -124,10 +155,45 @@ export class DrivetrainSystem {
       if (this.gear < 6 && this.rpm >= BMW_M4_GT3_SPEC.upshiftRpm && vehicleForwardSpeedMs > 8) {
         this.gear = (this.gear + 1) as 1 | 2 | 3 | 4 | 5 | 6;
         this.shiftCutTimer = BMW_M4_GT3_SPEC.shiftCutTimeSec;
+        upshiftTriggered = true;
       } else if (this.gear > 1 && this.rpm <= BMW_M4_GT3_SPEC.downshiftRpm) {
         this.gear = (this.gear - 1) as 1 | 2 | 3 | 4 | 5 | 6;
         this.blipTimer = 0.08;
+        downshiftTriggered = true;
       }
+    }
+
+    // Twin-turbo P58 boost pressure dynamics (0..2.25 bar) + overrun exhaust pop/crackle trigger
+    const rpmSpool = clamp((this.rpm - 2000) / 3600, 0, 1);
+    const targetBoost =
+      this.shiftCutTimer > 0
+        ? this.boostBar * 0.65
+        : throttle * rpmSpool * 2.25 * (ENGINE_MAP_SCALE[clamp(Math.round(params.engineMap), 1, 4)] ?? 1.0);
+    const boostRate = targetBoost > this.boostBar ? 4.4 : 9.2;
+    this.boostBar += (targetBoost - this.boostBar) * Math.min(1, boostRate * dt);
+
+    const throttleDrop = this.prevThrottle - throttle;
+    this.prevThrottle = throttle;
+    if (upshiftTriggered && this.rpm > 4800) {
+      this.backfireTimer = Math.max(this.backfireTimer, 0.12);
+      this.backfirePeak = Math.max(this.backfirePeak, 0.95);
+    } else if (downshiftTriggered && this.rpm > 3400) {
+      this.backfireTimer = Math.max(this.backfireTimer, 0.24);
+      this.backfirePeak = Math.max(this.backfirePeak, 0.85);
+    } else if (throttleDrop > 0.24 && throttle < 0.12 && this.rpm > 3500) {
+      const rpmWeight = clamp((this.rpm - 3500) / 3400, 0.35, 1.0);
+      this.backfireTimer = Math.max(this.backfireTimer, 0.36 * rpmWeight);
+      this.backfirePeak = Math.max(this.backfirePeak, 0.78 * rpmWeight);
+    }
+
+    let backfireIntensity = 0;
+    if (this.backfireTimer > 0) {
+      this.backfireTimer = Math.max(0, this.backfireTimer - dt);
+      this.backfirePhase += dt * 46;
+      const crackleGate = Math.pow(Math.max(0, Math.sin(this.backfirePhase) * Math.cos(this.backfirePhase * 0.63)), 2);
+      const env = clamp(this.backfireTimer / 0.22, 0, 1);
+      backfireIntensity = clamp(this.backfirePeak * env * (0.28 + 0.72 * crackleGate), 0, 1);
+      if (this.backfireTimer <= 0) this.backfirePeak = 0;
     }
 
     // Engine torque from configured maxPowerKw & P58 torque curve
@@ -151,10 +217,11 @@ export class DrivetrainSystem {
       }
     }
 
-    // Engine braking on lift-off
+    // Engine braking on lift-off: MUST always oppose actual wheel rotation direction (avgRearOmega),
+    // so rolling backward in 1st gear brakes the roll instead of accelerating backward!
     const engineBrakeNm =
-      throttle < 0.05 && Math.abs(avgRearOmega) > 2
-        ? -Math.sign(gearRatio) * (45 + (this.rpm / BMW_M4_GT3_SPEC.redlineRpm) * 75)
+      throttle < 0.05 && Math.abs(avgRearOmega) > 1.5 && gearRatio !== 0
+        ? -Math.sign(avgRearOmega) * Math.sign(gearRatio) * (45 + (this.rpm / BMW_M4_GT3_SPEC.redlineRpm) * 75)
         : 0;
 
     const rawEngineTorque =
@@ -226,6 +293,10 @@ export class DrivetrainSystem {
       tcActive,
       absPerWheel,
       tcFactor,
+      boostBar: this.boostBar,
+      shiftCutActive: this.shiftCutTimer > 0,
+      downshiftBlipActive: this.blipTimer > 0,
+      backfireIntensity,
     };
   }
 

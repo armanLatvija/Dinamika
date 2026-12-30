@@ -410,7 +410,17 @@ console.log('\n7. Hybrid Soft-Body Crash & Deforming Collision Hull Test (100 km
   }
 
   const frontNode = finalOut.crashNodes.find((n) => n.id === 'frontCenter');
+  const frontLeftNode = finalOut.crashNodes.find((n) => n.id === 'frontLeft');
+  const frontRightNode = finalOut.crashNodes.find((n) => n.id === 'frontRight');
+  const rearCenterNode = finalOut.crashNodes.find((n) => n.id === 'rearCenter');
   const frontDeformM = frontNode ? frontNode.deformLocal.length() : 0;
+  const frontCompress = frontNode?.axialCompress ?? 1.0;
+  const poleFinite = Boolean(
+    frontNode?.poleBiasLocal &&
+      Number.isFinite(frontNode.poleBiasLocal.x) &&
+      Number.isFinite(frontNode.poleBiasLocal.y) &&
+      Number.isFinite(frontNode.poleBiasLocal.z),
+  );
 
   assert(
     !anyNonFinite && finalOut.telemetry.damageLevel > 0.1,
@@ -426,6 +436,78 @@ console.log('\n7. Hybrid Soft-Body Crash & Deforming Collision Hull Test (100 km
     Math.abs(maxReboundZ) < 12.0,
     'Energy-absorbing crush prevents hard elastic rebound',
     `maxRebound=${Math.abs(maxReboundZ).toFixed(2)} m/s (vs 28.0 m/s impact)`,
+  );
+  assert(
+    Boolean(
+      frontNode &&
+        frontLeftNode &&
+        frontRightNode &&
+        rearCenterNode &&
+        frontLeftNode.crushRatio > 0.05 &&
+        frontRightNode.crushRatio > 0.05 &&
+        rearCenterNode.crushRatio < 0.001 &&
+        frontCompress < 1.0 &&
+        poleFinite,
+    ),
+    'Head-on crash buckles all 3 front IK rails & outputs valid IK state while rear stays clean',
+    `FL=${frontLeftNode?.crushRatio.toFixed(2)}, FC=${frontNode?.crushRatio.toFixed(2)}, FR=${frontRightNode?.crushRatio.toFixed(2)}, RC=${rearCenterNode?.crushRatio.toFixed(2)}, compress=${frontCompress.toFixed(3)}`,
+  );
+}
+
+// =========================================================================
+// TEST 8: Oblique Front-Left Corner Crash & Asymmetric Alignment Damage
+// =========================================================================
+console.log('\n[TEST 8] Oblique Front-Left IK Corner Crash & Alignment Reset');
+{
+  const cornerObstacle = (pt: Vec3) => {
+    // Angled rigid barrier positioned ahead of the front-left corner (+X, +Z)
+    const minX = 0.25;
+    const maxX = 4.0;
+    const minZ = 6.5;
+    const maxZ = 10.0;
+    if (pt.x < minX || pt.x > maxX || pt.z < minZ || pt.z > maxZ || pt.y < 0 || pt.y > 3.0) {
+      return null;
+    }
+    const px = Math.min(pt.x - minX, maxX - pt.x);
+    const pz = Math.min(pt.z - minZ, maxZ - pt.z);
+    const pen = Math.min(px, pz);
+    return {
+      penetration: pen,
+      normalWorld: pz <= px ? new Vec3(0, 0, -1) : new Vec3(-1, 0, 0),
+    };
+  };
+
+  const ctrl = new VehicleController({ ...DEFAULT_BMW_M4_GT3_PARAMS });
+  ctrl.setObstacleQuery(cornerObstacle);
+  ctrl.reset(new Vec3(0, 0, 0), 0);
+  ctrl.body.linearVelocity.set(0, 0, 24);
+
+  let out = ctrl.stepSubstep(PHYSICS_FIXED_DT, { throttle: 0, brake: 0, steer: 0, handbrake: 0 });
+  for (let i = 0; i < 360 * 1.5; i++) {
+    out = ctrl.stepSubstep(PHYSICS_FIXED_DT, { throttle: 0, brake: 0, steer: 0, handbrake: 0 });
+  }
+
+  const fl = out.crashNodes.find((n) => n.id === 'frontLeft');
+  const fr = out.crashNodes.find((n) => n.id === 'frontRight');
+  const alignAfter = ctrl.softBody.getCornerAlignmentDamage();
+
+  assert(
+    Boolean(fl && fr && fl.crushRatio > fr.crushRatio + 0.05),
+    'Oblique FL corner crash crushes frontLeft more than frontRight',
+    `FL=${fl?.crushRatio.toFixed(2) ?? '0'}, FR=${fr?.crushRatio.toFixed(2) ?? '0'}`,
+  );
+  assert(
+    Math.abs(alignAfter[0].toeRad) > 0.001 || Math.abs(alignAfter[0].camberRad) > 0.001,
+    'Damaged front-left rail bends FL wheel alignment',
+    `FL toe=${((alignAfter[0].toeRad * 180) / Math.PI).toFixed(2)}°, camber=${((alignAfter[0].camberRad * 180) / Math.PI).toFixed(2)}°`,
+  );
+
+  ctrl.reset(new Vec3(0, 0, 0), 0);
+  const alignReset = ctrl.softBody.getCornerAlignmentDamage();
+  assert(
+    alignReset.every((a) => a.toeRad === 0 && a.camberRad === 0),
+    'Reset clears all corner alignment damage back to zero',
+    `maxToe=${Math.max(...alignReset.map((a) => Math.abs(a.toeRad)))}`,
   );
 }
 

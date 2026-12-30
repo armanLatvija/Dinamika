@@ -36,6 +36,7 @@ export type TransformSpace = 'world' | 'local';
 export type PlayState = 'stopped' | 'playing' | 'paused';
 
 export type CloudQuality = 'low' | 'medium' | 'high';
+export type SmokeQuality = 'low' | 'medium' | 'high' | 'ultra';
 
 export type ToneMappingMode = 'AgX' | 'ACESFilmic';
 
@@ -48,7 +49,9 @@ export type AtmospherePresetName =
   | 'Clear Noon'
   | 'Baltic Overcast'
   | 'Dawn Mist'
-  | 'Twilight';
+  | 'Twilight'
+  | 'Alpine Noon'
+  | 'Rally Storm';
 
 export type Vec3 = [number, number, number];
 
@@ -153,14 +156,17 @@ export interface WorldEnvironmentParams {
   cloudShadowsEnabled: boolean;
   cloudShadowStrength: number; // 0 to 1
   cloudQuality: CloudQuality;
-  // Height Fog
+  // Height Fog & Aerial Perspective
   fogEnabled: boolean;
   fogDensity: number; // 0 to 0.02
   fogHeightFalloff: number; // 0.005 to 0.25
   fogBaseHeight: number; // -20 to 40
-  // Post-Processing
+  aerialHazeStrength: number; // 0 to 1.0 (subtle atmospheric horizon depth)
+  // Post-Processing & Photorealistic Grading
   toneMapping: ToneMappingMode;
   exposure: number; // 0.3 to 2.5
+  contrast: number; // 0.85 to 1.35
+  saturation: number; // 0.7 to 1.35
   bloomEnabled: boolean;
   bloomStrength: number; // 0 to 1.5
   bloomThreshold: number; // 0.3 to 3.0
@@ -169,7 +175,7 @@ export interface WorldEnvironmentParams {
   motionBlurEnabled: boolean;
   motionBlurStrength: number; // 0 to 1.5
   motionBlurSamples: number; // 4 | 8 | 12 | 16
-  // Shadows (Sun & Renderer)
+  // RT-Like Shadows, WebGPU GTAO & Under-Car Contact Occlusion
   shadowsEnabled: boolean;
   shadowMapSize: ShadowMapSize;
   shadowType: ShadowTypeMode;
@@ -178,6 +184,31 @@ export interface WorldEnvironmentParams {
   shadowNormalBias: number; // 0 to 0.15
   shadowRadius: number; // 0 to 6
   shadowIntensity: number; // 0 to 1
+  gtaoEnabled: boolean;
+  gtaoIntensity: number; // 0 to 2.0
+  gtaoRadius: number; // 0.15 to 2.5
+  contactShadowStrength: number; // 0 to 1.0 (deep under-car floorpan/wheelwell AO)
+  // Proving Ground Wetness & Adaptive Rut Subdivision
+  mudWetness: number; // 0 to 1.0 (standing puddle reflections in mud pit & ruts)
+  rutSubdivisionQuality: CloudQuality; // adaptive quadtree resolution in carved ruts
+  // Tire Smoke Particles (Assetto Corsa-style default) + Optional 3D Volumetric Fluid Toggle
+  particlesEnabled: boolean;
+  volumetricSmokeEnabled: boolean; // default false: lightweight AC-style particles; true: 3D fluid raymarching
+  particleQuality: SmokeQuality;
+  particleAmount: number; // 0 to 2.5 emission multiplier
+  particleDensity: number; // 0.2 to 2.5 opacity & shadow density
+  particleCastShadows: boolean;
+  // Dynamic Car Reflection Probe & Optional Ray Tracing Reflections
+  carReflectionProbeEnabled: boolean;
+  carReflectionIntensity: number; // 0 to 2.5
+  rayTracedReflectionsEnabled: boolean; // default false
+  rayTracedReflectionsStrength: number; // 0 to 1.5
+  // Procedural Engine Audio, Exhaust Acoustics & 8D Spatial Audio
+  audioEnabled: boolean;
+  audioVolume: number; // 0 to 1.5
+  audio8DEnabled: boolean;
+  audio8DIntensity: number; // 0 to 1.2
+  exhaustAcoustics: number; // 0 to 1.5
 }
 
 export interface SceneTreeSnapshotItem {

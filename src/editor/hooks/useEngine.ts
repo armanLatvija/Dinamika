@@ -27,6 +27,7 @@ export interface EditorState {
   snapEnabled: boolean;
   shadingMode: ShadingMode;
   gridVisible: boolean;
+  rubberOverlayEnabled: boolean;
   flySpeed: number;
   canUndo: boolean;
   canRedo: boolean;
@@ -68,6 +69,7 @@ export function useEngine(containerRef: React.RefObject<HTMLDivElement | null>) 
     snapEnabled: false,
     shadingMode: 'lit',
     gridVisible: true,
+    rubberOverlayEnabled: false,
     flySpeed: 14,
     canUndo: false,
     canRedo: false,
@@ -120,6 +122,9 @@ export function useEngine(containerRef: React.RefObject<HTMLDivElement | null>) 
       }),
       engine.on('gridVisibleChanged', (gridVisible) => {
         setState((s) => ({ ...s, gridVisible }));
+      }),
+      engine.on('rubberOverlayChanged', (rubberOverlayEnabled) => {
+        setState((s) => ({ ...s, rubberOverlayEnabled }));
       }),
       engine.on('flySpeedChanged', (flySpeed) => {
         setState((s) => ({ ...s, flySpeed }));

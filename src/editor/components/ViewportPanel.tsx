@@ -11,6 +11,7 @@ interface ViewportPanelProps {
   playState: PlayState;
   shadingMode: ShadingMode;
   gridVisible: boolean;
+  rubberOverlayEnabled: boolean;
   flySpeed: number;
   stats: EngineStats;
   vehicleTelemetry: VehicleTelemetry | null;
@@ -38,62 +39,86 @@ function getBrakeColor(tempC: number): string {
   return '#f43f5e';
 }
 
-const TireCard: React.FC<{ w: WheelTelemetry }> = ({ w }) => (
-  <div className="bg-[#0b0e14]/85 border border-white/10 rounded-[5px] p-1.5 w-[144px] font-mono-num text-[9px] leading-tight">
-    <div className="flex items-center justify-between mb-1">
-      <span className="font-bold text-white text-[9.5px]">{w.id}</span>
-      <span
-        className="font-semibold"
-        style={{
-          color:
-            w.psiHot >= 26.3 && w.psiHot <= 27.7
-              ? '#22c55e'
-              : w.psiHot < 25.5 || w.psiHot > 28.5
-                ? '#f43f5e'
-                : '#f59e0b',
-        }}
-      >
-        {w.psiHot.toFixed(1)} psi
-      </span>
-    </div>
-    {/* IMO Surface Temp Bar (°C) */}
-    <div className="grid grid-cols-3 gap-0.5 mb-1">
-      {w.tempIMO.map((t, i) => (
-        <div
-          key={i}
-          className="rounded-[2px] text-center py-[1px] font-semibold text-[#0b0e14] text-[7.8px] whitespace-nowrap"
-          style={{ backgroundColor: getTempColor(t) }}
-        >
-          {Math.round(t)}°C
+function getThermalBadge(tempC: number): { label: string; color: string; bg: string } {
+  if (tempC < 68) return { label: 'COLD', color: '#38bdf8', bg: 'rgba(56,189,248,0.18)' };
+  if (tempC <= 96) return { label: 'OPT', color: '#22c55e', bg: 'rgba(34,197,94,0.18)' };
+  return { label: 'HOT', color: '#f43f5e', bg: 'rgba(244,63,94,0.22)' };
+}
+
+const TireCard: React.FC<{ w: WheelTelemetry }> = ({ w }) => {
+  const effectiveTemp = 0.62 * ((w.tempIMO[0] + w.tempIMO[1] + w.tempIMO[2]) / 3) + 0.38 * w.tempCarcassC;
+  const badge = getThermalBadge(effectiveTemp);
+  return (
+    <div className="bg-[#0b0e14]/88 border border-white/10 rounded-[5px] p-1.5 w-[150px] font-mono-num text-[9px] leading-tight">
+      <div className="flex items-center justify-between mb-1">
+        <div className="flex items-center gap-1">
+          <span className="font-bold text-white text-[9.5px]">{w.id}</span>
+          <span
+            className="px-1 rounded-[2px] text-[7px] font-bold tracking-wider"
+            style={{ color: badge.color, backgroundColor: badge.bg }}
+          >
+            {badge.label}
+          </span>
         </div>
-      ))}
+        <span
+          className="font-semibold"
+          style={{
+            color:
+              w.psiHot >= 26.3 && w.psiHot <= 27.7
+                ? '#22c55e'
+                : w.psiHot < 25.5 || w.psiHot > 28.5
+                  ? '#f43f5e'
+                  : '#f59e0b',
+          }}
+        >
+          {w.psiHot.toFixed(1)} psi
+        </span>
+      </div>
+      {/* IMO Surface Temp Bar (°C) */}
+      <div className="grid grid-cols-3 gap-0.5 mb-1">
+        {w.tempIMO.map((t, i) => (
+          <div
+            key={i}
+            className="rounded-[2px] text-center py-[1px] font-semibold text-[#0b0e14] text-[7.8px] whitespace-nowrap"
+            style={{ backgroundColor: getTempColor(t) }}
+          >
+            {Math.round(t)}°C
+          </div>
+        ))}
+      </div>
+      <div className="grid grid-cols-2 gap-x-1.5 text-[8.2px] text-[#9aa3b2]">
+        <span>
+          Carc <strong style={{ color: getTempColor(w.tempCarcassC) }}>{Math.round(w.tempCarcassC)}°C</strong>
+        </span>
+        <span className="text-right">
+          Core <strong style={{ color: getTempColor(w.tempCoreC) }}>{Math.round(w.tempCoreC)}°C</strong>
+        </span>
+        <span>
+          Fz <strong className="text-[#e4e7ec]">{w.fz}N</strong>
+        </span>
+        <span className="text-right">
+          Brk <strong style={{ color: getBrakeColor(w.brakeTempC) }}>{w.brakeTempC}°C</strong>
+        </span>
+        <span>
+          κ <strong className="text-[#e4e7ec]">{(w.slipRatio * 100).toFixed(1)}%</strong>
+        </span>
+        <span className="text-right">
+          α <strong className="text-[#e4e7ec]">{w.slipAngleDeg.toFixed(1)}°</strong>
+        </span>
+        <span>
+          Flx <strong className="text-cyan-300">{w.verticalDeflectionMm.toFixed(1)}/{w.lateralFlexMm.toFixed(1)}</strong>
+        </span>
+        <span className="text-right">
+          Grn <strong className="text-amber-300">{(w.graining * 100).toFixed(0)}%</strong>
+        </span>
+        <span className="col-span-2 flex items-center justify-between pt-0.5 border-t border-white/5 mt-0.5">
+          <span>μ {w.muEffective.toFixed(2)}</span>
+          <span>W {(100 - w.wear * 100).toFixed(0)}%</span>
+        </span>
+      </div>
     </div>
-    <div className="grid grid-cols-2 gap-x-1.5 text-[8.2px] text-[#9aa3b2]">
-      <span>
-        Fz <strong className="text-[#e4e7ec]">{w.fz}N</strong>
-      </span>
-      <span className="text-right">
-        C <strong style={{ color: getTempColor(w.tempCarcassC) }}>{Math.round(w.tempCarcassC)}°C</strong>
-      </span>
-      <span>
-        κ <strong className="text-[#e4e7ec]">{(w.slipRatio * 100).toFixed(1)}%</strong>
-      </span>
-      <span className="text-right">
-        α <strong className="text-[#e4e7ec]">{w.slipAngleDeg.toFixed(1)}°</strong>
-      </span>
-      <span>
-        Flx <strong className="text-cyan-300">{w.verticalDeflectionMm.toFixed(1)}/{w.lateralFlexMm.toFixed(1)}</strong>
-      </span>
-      <span className="text-right">
-        Brk <strong style={{ color: getBrakeColor(w.brakeTempC) }}>{w.brakeTempC}°C</strong>
-      </span>
-      <span className="col-span-2 flex items-center justify-between pt-0.5 border-t border-white/5 mt-0.5">
-        <span>μ {w.muEffective.toFixed(2)}</span>
-        <span>W {(100 - w.wear * 100).toFixed(0)}%</span>
-      </span>
-    </div>
-  </div>
-);
+  );
+};
 
 export const ViewportPanel: React.FC<ViewportPanelProps> = ({
   canvasContainerRef,
@@ -104,6 +129,7 @@ export const ViewportPanel: React.FC<ViewportPanelProps> = ({
   playState,
   shadingMode,
   gridVisible,
+  rubberOverlayEnabled,
   flySpeed,
   stats,
   vehicleTelemetry,
@@ -226,6 +252,18 @@ export const ViewportPanel: React.FC<ViewportPanelProps> = ({
             Grid
           </button>
 
+          <button
+            onClick={() => engineRef.current?.toggleRubberOverlay()}
+            title="Toggle 8K Unlit Thermal Map & IMO Tire Temp Overlay (H)"
+            className={`hud-glass h-6 px-2 rounded-[5px] text-[10px] font-medium flex items-center gap-1 transition-colors ${
+              rubberOverlayEnabled
+                ? 'text-cyan-300 border-cyan-500/50 bg-cyan-500/15'
+                : 'text-[#9aa3b2] hover:text-white'
+            }`}
+          >
+            Thermal Map (H)
+          </button>
+
           <div
             className="hud-glass h-6 px-2 rounded-[5px] text-[10px] font-mono-num text-[#c8cfd9] flex items-center gap-1"
             title="Camera Fly Speed (hold RMB + Scroll to adjust)"
@@ -338,7 +376,23 @@ export const ViewportPanel: React.FC<ViewportPanelProps> = ({
                 </div>
                 <div className="flex items-center justify-between text-[8px] font-mono-num uppercase text-[#9aa3b2]">
                   <span>M{vehicleTelemetry.engineMap} • BB {(vehicleTelemetry.brakeBiasFront * 100).toFixed(1)}%</span>
-                  <span>{vehicleTelemetry.surface}</span>
+                  <span
+                    className={`font-bold ${
+                      vehicleTelemetry.surface === 'mud'
+                        ? 'text-amber-500'
+                        : vehicleTelemetry.surface === 'sand'
+                          ? 'text-yellow-300'
+                          : vehicleTelemetry.surface === 'gravel'
+                            ? 'text-stone-300'
+                            : vehicleTelemetry.surface === 'grass'
+                              ? 'text-emerald-400'
+                              : vehicleTelemetry.surface === 'curb'
+                                ? 'text-rose-400'
+                                : 'text-[#c8cfd9]'
+                    }`}
+                  >
+                    {vehicleTelemetry.surface}
+                  </span>
                 </div>
               </div>
 
@@ -405,6 +459,10 @@ export const ViewportPanel: React.FC<ViewportPanelProps> = ({
               <span>V Center</span>
               <span className="text-[#4a5568]">•</span>
               <span>T Tires</span>
+              <span className="text-[#4a5568]">•</span>
+              <span>L Lights</span>
+              <span className="text-[#4a5568]">•</span>
+              <span>H Thermal Map</span>
               <span className="text-[#4a5568]">•</span>
               <span>R Reset</span>
             </div>

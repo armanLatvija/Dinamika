@@ -4,17 +4,56 @@ export type CornerIndex = 0 | 1 | 2 | 3; // 0=FL, 1=FR, 2=RL, 3=RR
 export type CornerId = 'FL' | 'FR' | 'RL' | 'RR';
 export const CORNER_IDS: readonly CornerId[] = ['FL', 'FR', 'RL', 'RR'];
 
-export type SurfaceType = 'asphalt' | 'curb' | 'gravel' | 'grass';
-export type VehicleCameraMode = 'chase' | 'cockpit' | 'wheel' | 'hood' | 'free';
+export type SurfaceType = 'asphalt' | 'curb' | 'gravel' | 'grass' | 'mud' | 'sand';
+export type VehicleCameraMode = 'chase' | 'cockpit' | 'helmet' | 'wheel' | 'hood' | 'free';
 
 export interface GroundSample {
   height: number;
   normal: Vec3;
   surface: SurfaceType;
   gripScale: number;
+  /** Carved soft-surface rut depth at this sample point (meters, >= 0) */
+  rutDepth?: number;
+  /** Displaced volume-conserved berm/shoulder height at this sample point (meters, >= 0) */
+  rutBermHeight?: number;
+  /** Rut heightfield slope dH/dx for wheel tramlining and berm climb physics */
+  rutGradX?: number;
+  /** Rut heightfield slope dH/dz for wheel tramlining and berm climb physics */
+  rutGradZ?: number;
+  /** Local surface wetness / standing water factor [0..1] */
+  wetness?: number;
 }
 
 export type GroundQueryFn = (worldX: number, worldZ: number) => GroundSample;
+
+export interface WheelCarveInfo {
+  worldX: number;
+  worldZ: number;
+  forwardX: number;
+  forwardZ: number;
+  surface: SurfaceType;
+  fz: number;
+  speedMs: number;
+  slipMag: number;
+  tireWidthM: number;
+  dt: number;
+  /** Signed wheel-plane forward velocity along wheel heading (m/s) */
+  vxWheel?: number;
+  /** Signed tire tread rim speed (wheelOmega * loadedRadius, m/s) */
+  wheelRimVelMs?: number;
+  /** Signed lateral sliding velocity along wheel-left axis (m/s) */
+  lateralSlipVelMs?: number;
+  /** Corner index (0=FL, 1=FR, 2=RL, 3=RR) for continuous swept rut stamping */
+  cornerIndex?: CornerIndex;
+  /** Stable per-vehicle-wheel identifier for swept rut interpolation across frames */
+  wheelId?: string;
+}
+
+/**
+ * Called by 360 Hz vehicle physics when a wheel rolls/slips over a deformable soft surface
+ * (mud, sand, loose gravel). Returns instantaneous rut sinkage depth in meters.
+ */
+export type SoftSurfaceCarveFn = (info: WheelCarveInfo) => number;
 
 export interface VehicleInput {
   throttle: number; // 0..1
@@ -97,10 +136,15 @@ export interface VehiclePhysicsParams {
   tcEnabled: boolean;
   tcLevel: number; // 0..10
   steerAssist: number; // 0..1 speed-adaptive steering smoothing for keyboard input
+  steeringSmoothing: number; // 0..1 input turn-in / return damping
+  throttleSmoothing: number; // 0..1 accelerator pedal ramp smoothing
+  brakeSmoothing: number; // 0..1 brake pedal ramp smoothing
 }
 
 export interface WheelTelemetry {
   id: CornerId;
+  inContact: boolean;
+  worldPos: [number, number, number];
   fz: number; // N vertical load
   fx: number; // N longitudinal force in wheel plane
   fy: number; // N lateral force in wheel plane
@@ -108,6 +152,9 @@ export interface WheelTelemetry {
   muEffective: number; // effective peak mu(Fz, thermal, pressure, wear, surface)
   slipRatio: number; // kappa (dimensionless)
   slipAngleDeg: number; // alpha (degrees)
+  slipSpeedMs: number; // combined contact patch sliding velocity (m/s)
+  slipLongMs: number; // longitudinal contact patch sliding velocity vsx (m/s)
+  slipLatMs: number; // lateral contact patch sliding velocity vsy (m/s)
   camberDeg: number; // live dynamic camber (degrees)
   suspensionCompressionMm: number; // mm
   verticalDeflectionMm: number; // mm tire sidewall compression
@@ -122,6 +169,9 @@ export interface WheelTelemetry {
   brakeTempC: number; // rotor °C
   omegaRadS: number; // wheel angular velocity (rad/s)
   surface: SurfaceType;
+  rutDepthM: number; // live sinkage / rut trough depth under wheel (m)
+  wetness: number; // local standing water / puddle wetness [0..1]
+  mudClog: number; // residual mud packed onto tire tread [0..1]
 }
 
 export interface WheelRenderState {
@@ -137,12 +187,18 @@ export interface WheelRenderState {
 
 export interface VehicleTelemetry {
   speedKmh: number;
+  speedMs: number;
   rpm: number;
   maxRpm: number;
   gear: -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6;
   throttle: number;
   brake: number;
   steering: number; // normalized [-1..1]
+  boostBar: number; // modeled twin-turbo boost pressure (0..2.3 bar)
+  shiftCutActive: boolean; // ignition-cut upshift event
+  downshiftBlipActive: boolean; // auto-blip downshift bark
+  backfireIntensity: number; // overrun exhaust pop/crackle trigger [0..1]
+  landingImpactG: number; // vertical touchdown impact intensity for chassis thump & dust burst
   surface: SurfaceType;
   absActive: boolean;
   tcActive: boolean;
@@ -169,6 +225,8 @@ export interface CrashNodeDeformState {
   restLocal: Vec3;
   deformLocal: Vec3; // plastic + elastic displacement in vehicle-local space
   crushRatio: number; // 0..1
+  poleBiasLocal?: Vec3; // car-local pole-vector offset driven by 3D impact direction
+  axialCompress?: number; // axial accordion rail shortening ratio [0.84..1.0]
 }
 
 export interface VehicleStepOutput {

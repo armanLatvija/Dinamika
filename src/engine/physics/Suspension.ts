@@ -4,8 +4,10 @@ import type { CornerIndex, GroundSample, VehiclePhysicsParams } from './PhysicsT
 import type { RigidBody } from './RigidBody.ts';
 
 export interface CornerSuspensionState {
+  inContact: boolean; // true only when tire bottom is physically touching ground
   compressionM: number; // bump travel from droop-extended rest (0..maxTravel)
   compressionVelMs: number; // positive = compressing (bump)
+  visualDroopOffsetM: number; // negative when wheel hangs in droop below static hub
   tireDeflectionM: number; // vertical sidewall compression (>= 0)
   loadedRadiusM: number; // r_free - tireDeflectionM
   contactPatchLenM: number; // 2 * sqrt(2 * r * deflection)
@@ -45,6 +47,8 @@ function evalFourWayDamper(
  * 4-Corner Double-Wishbone Suspension + Compliant Vertical Tire Sidewall + Front/Rear ARBs.
  * Computes live suspension compression, bump-stop engagement, asymmetric 4-way damping,
  * lateral ARB load transfer, dynamic camber gain, and vertical tire radius deflection.
+ * Strictly contact-gated so airborne wheels exert zero spring/damper/ARB force and extend
+ * cleanly into physical droop travel.
  */
 export class SuspensionSystem {
   readonly corners: [
@@ -63,8 +67,10 @@ export class SuspensionSystem {
 
   constructor() {
     const makeCorner = (): CornerSuspensionState => ({
+      inContact: true,
       compressionM: 0.025,
       compressionVelMs: 0,
+      visualDroopOffsetM: 0,
       tireDeflectionM: 0.013,
       loadedRadiusM: BMW_M4_GT3_SPEC.frontFreeRadius - 0.013,
       contactPatchLenM: 0.19,
@@ -134,8 +140,10 @@ export class SuspensionSystem {
       const tireDefl = fz / BMW_M4_GT3_SPEC.tireVerticalStiffnessNominal;
 
       const c = this.corners[i];
+      c.inContact = true;
       c.compressionM = comp;
       c.compressionVelMs = 0;
+      c.visualDroopOffsetM = 0;
       c.tireDeflectionM = tireDefl;
       c.loadedRadiusM = freeR - tireDefl;
       c.contactPatchLenM = 2 * Math.sqrt(Math.max(0, 2 * freeR * tireDefl));
@@ -176,6 +184,7 @@ export class SuspensionSystem {
     const fNomHubY = BMW_M4_GT3_SPEC.frontFreeRadius - fStaticTireDefl;
     const rNomHubY = BMW_M4_GT3_SPEC.rearFreeRadius - rStaticTireDefl;
     const maxTravel = BMW_M4_GT3_SPEC.maxBumpTravelM + BMW_M4_GT3_SPEC.maxDroopTravelM;
+    const maxDroop = BMW_M4_GT3_SPEC.maxDroopTravelM;
     const baseMountLocalOffset = [
       // Nominal hub position relative to CoM when body is at static cgHeight
       fNomHubY - params.cgHeight,
@@ -195,14 +204,6 @@ export class SuspensionSystem {
     const upY = Math.max(0.45, bodyUp.y);
     // Smoothly disable wheel spring forces if chassis rolls over past ~60°
     const uprightFactor = smoothstep(0.15, 0.5, bodyUp.y);
-
-    // First pass: measure geometric compression & tire sidewall deflection per corner
-    const prevComps = [
-      this.corners[0].compressionM,
-      this.corners[1].compressionM,
-      this.corners[2].compressionM,
-      this.corners[3].compressionM,
-    ];
 
     const springForces = [0, 0, 0, 0];
 
@@ -231,68 +232,120 @@ export class SuspensionSystem {
       // Positive delta = chassis moved closer to ground than static ride height
       const totalClosure = (staticClearanceY - bodyMountClearanceY) / upY;
 
-      // Distribute closure cleanly between suspension spring (1/kSpring) and tire sidewall (1/kTire) in series
-      const complianceRatioSusp = (1 / kSpring) / (1 / kSpring + 1 / kTire);
-      const targetComp = clamp(staticComp + totalClosure * complianceRatioSusp, 0, maxTravel);
-
-      // Filtered vertical compression velocity derived directly from rigid-body point velocity
-      // Clamped to +/-8 m/s so steep hill impacts never inject runaway damper spikes
-      const relVelY = clamp(-this.sMountVel.dot(gs.normal), -8.0, 8.0);
-      const rawSuspVel = relVelY * complianceRatioSusp;
-      c.compressionVelMs = rawSuspVel;
-      c.compressionM = targetComp;
-
-      // Remaining closure lives in the compliant vertical tire sidewall
-      const deltaTire = totalClosure - (targetComp - staticComp);
-      const tireDefl = clamp(staticTireDefl + deltaTire, 0, freeR * 0.24);
-      c.tireDeflectionM = tireDefl;
-      c.loadedRadiusM = freeR - tireDefl;
-      c.contactPatchLenM = 2 * Math.sqrt(Math.max(0, 2 * freeR * tireDefl));
-
-      // Contact patch world point
+      // Contact patch world point projected vertically onto ground directly below wheel
       c.contactPointWorld.set(this.sWorldMount.x, gs.height, this.sWorldMount.z);
 
-      // Ride height above ground (static setup height shifted by dynamic chassis closure)
+      // Ride height above ground (accurate even when high in the air!)
       const baseRh = (isFront ? params.frontRideHeightMm : params.rearRideHeightMm) * 0.001;
-      c.rideHeightM = Math.max(0, baseRh - (targetComp - staticComp));
+      c.rideHeightM = Math.max(0, baseRh - totalClosure);
 
-      // Spring force (linear wheel rate + bounded progressive rubber bump stop)
-      let fSusp = kSpring * c.compressionM;
-      if (c.compressionM > BMW_M4_GT3_SPEC.bumpStopEngageM) {
-        const pen = Math.min(0.06, c.compressionM - BMW_M4_GT3_SPEC.bumpStopEngageM);
-        fSusp += BMW_M4_GT3_SPEC.bumpStopRateNm * pen * pen * 3.0;
-      }
+      // Check true tire-to-ground contact:
+      // The main spring becomes fully unloaded when totalClosure <= -(staticComp + staticTireDefl).
+      // Beyond that, the wheel hangs in droop and has ZERO contact with the ground!
+      const contactThreshold = -(staticComp + staticTireDefl);
+      const isTouchingGround = uprightFactor > 0.05 && totalClosure > contactThreshold;
 
-      // Asymmetric 4-way damper
-      const fDamp = isFront
-        ? evalFourWayDamper(
-            c.compressionVelMs,
-            BMW_M4_GT3_SPEC.frontSlowBump,
-            BMW_M4_GT3_SPEC.frontFastBump,
-            BMW_M4_GT3_SPEC.frontSlowRebound,
-            BMW_M4_GT3_SPEC.frontFastRebound,
-            params.damperScale,
-          )
-        : evalFourWayDamper(
-            c.compressionVelMs,
-            BMW_M4_GT3_SPEC.rearSlowBump,
-            BMW_M4_GT3_SPEC.rearFastBump,
-            BMW_M4_GT3_SPEC.rearSlowRebound,
-            BMW_M4_GT3_SPEC.rearFastRebound,
-            params.damperScale,
+      if (!isTouchingGround) {
+        // AIRBORNE WHEEL: ZERO spring, ZERO damper, ZERO tire force!
+        // Smoothly extend visual wheel hub into physical droop travel (like real coilovers on droop straps).
+        c.inContact = false;
+        c.compressionM = 0;
+        c.compressionVelMs = 0;
+        c.tireDeflectionM = 0;
+        c.loadedRadiusM = freeR;
+        c.contactPatchLenM = 0;
+        springForces[idx] = 0;
+
+        // Droop travel smoothly extends under unsprung weight + helper spring (~18 rad/s)
+        const targetDroop = clamp(totalClosure + staticTireDefl, -maxDroop, -staticComp);
+        c.visualDroopOffsetM += (targetDroop - c.visualDroopOffsetM) * Math.min(1, 22 * dt);
+
+        c.hubLocalPos.set(
+          lx,
+          staticHubRelY + c.visualDroopOffsetM,
+          lz,
+        );
+      } else {
+        // GROUNDED WHEEL: Series spring + tire sidewall compliance
+        const complianceRatioSusp = (1 / kSpring) / (1 / kSpring + 1 / kTire);
+        const targetComp = clamp(staticComp + totalClosure * complianceRatioSusp, 0, maxTravel);
+        const deltaTire = totalClosure - (targetComp - staticComp);
+        const tireDefl = clamp(staticTireDefl + deltaTire, 0, freeR * 0.30);
+
+        if (tireDefl <= 1e-5) {
+          c.inContact = false;
+          c.compressionM = 0;
+          c.compressionVelMs = 0;
+          c.tireDeflectionM = 0;
+          c.loadedRadiusM = freeR;
+          c.contactPatchLenM = 0;
+          springForces[idx] = 0;
+          c.visualDroopOffsetM = -staticComp;
+          c.hubLocalPos.set(lx, staticHubRelY - staticComp, lz);
+        } else {
+          c.inContact = true;
+          c.compressionM = targetComp;
+          c.tireDeflectionM = tireDefl;
+          c.loadedRadiusM = freeR - tireDefl;
+          c.contactPatchLenM = 2 * Math.sqrt(Math.max(0, 2 * freeR * tireDefl));
+          c.visualDroopOffsetM = targetComp - staticComp;
+
+          // True impact compression velocity (raised cap to ±16 m/s for high drops & jump landings)
+          const relVelY = clamp(-this.sMountVel.dot(gs.normal), -16.0, 16.0);
+          const rawSuspVel = relVelY * complianceRatioSusp;
+          c.compressionVelMs = rawSuspVel;
+
+          // Smooth touchdown damping ramp over the first 4 mm of tire deflection so initial
+          // ground contact feels crisp and progressive with zero instantaneous velocity spike
+          const contactRamp = smoothstep(0.0, 0.004, tireDefl);
+
+          // Linear coilover spring + progressive quadratic rubber bump stop + hard bottom-out stop
+          let fSusp = kSpring * c.compressionM;
+          if (c.compressionM > BMW_M4_GT3_SPEC.bumpStopEngageM) {
+            const pen = Math.min(0.08, c.compressionM - BMW_M4_GT3_SPEC.bumpStopEngageM);
+            fSusp += BMW_M4_GT3_SPEC.bumpStopRateNm * pen * pen * 3.5;
+          }
+          // Chassis/suspension mechanical hard stop if extreme drop compresses past maxTravel
+          const hardBottomPen = totalClosure - (maxTravel - staticComp) - freeR * 0.14;
+          if (hardBottomPen > 0) {
+            fSusp += hardBottomPen * 480000;
+          }
+
+          // Asymmetric 4-way motorsport damper (active only when wheel is in contact!)
+          const fDamp =
+            (isFront
+              ? evalFourWayDamper(
+                  c.compressionVelMs,
+                  BMW_M4_GT3_SPEC.frontSlowBump,
+                  BMW_M4_GT3_SPEC.frontFastBump,
+                  BMW_M4_GT3_SPEC.frontSlowRebound,
+                  BMW_M4_GT3_SPEC.frontFastRebound,
+                  params.damperScale,
+                )
+              : evalFourWayDamper(
+                  c.compressionVelMs,
+                  BMW_M4_GT3_SPEC.rearSlowBump,
+                  BMW_M4_GT3_SPEC.rearFastBump,
+                  BMW_M4_GT3_SPEC.rearSlowRebound,
+                  BMW_M4_GT3_SPEC.rearFastRebound,
+                  params.damperScale,
+                )) * contactRamp;
+
+          // Tire sidewall damping prevents micro-bounces on hard landings
+          const fTireDamp =
+            relVelY * (1 - complianceRatioSusp) * BMW_M4_GT3_SPEC.tireVerticalDamping * contactRamp;
+
+          // Structural ceiling raised to 75 kN so drops from 5–10 m absorb energy realistically
+          springForces[idx] = clamp((fSusp + fDamp + fTireDamp) * uprightFactor, 0, 75000);
+
+          // Live hub visual position relative to vehicle CoM
+          c.hubLocalPos.set(
+            lx,
+            staticHubRelY + (c.compressionM - staticComp),
+            lz,
           );
-
-      // Tire sidewall damping prevents micro-bounces; cap total corner structural load to 28 kN
-      const fTireDamp = relVelY * (1 - complianceRatioSusp) * BMW_M4_GT3_SPEC.tireVerticalDamping;
-
-      springForces[idx] = clamp((fSusp + fDamp + fTireDamp) * uprightFactor, 0, 28000);
-
-      // Live hub visual position relative to vehicle CoM
-      c.hubLocalPos.set(
-        lx,
-        staticHubRelY + (c.compressionM - staticComp),
-        lz,
-      );
+        }
+      }
 
       // Dynamic double-wishbone camber gain + caster camber gain from steering
       const sideSign = i % 2 === 0 ? 1 : -1; // +1 = left, -1 = right
@@ -300,7 +353,7 @@ export class SuspensionSystem {
       const camberGain = isFront
         ? BMW_M4_GT3_SPEC.frontCamberGainDegPerM
         : BMW_M4_GT3_SPEC.rearCamberGainDegPerM;
-      const compFromStatic = c.compressionM - staticComp;
+      const compFromStatic = c.inContact ? c.compressionM - staticComp : c.visualDroopOffsetM;
       const casterGainDeg = isFront
         ? -Math.sin(params.casterDeg * DEG2RAD) * steerRoadAngleRad * (180 / Math.PI) * sideSign * 0.65
         : 0;
@@ -319,25 +372,33 @@ export class SuspensionSystem {
         wheelSteerRad = Math.atan((wb * tanDelta) / denom);
       }
       c.steerTotalRad = wheelSteerRad + toeRad;
-
-      void prevComps;
     }
 
     // Second pass: Front & Rear Anti-Roll Bars (ARB) lateral load transfer
-    const fArbDelta = (this.corners[0].compressionM - this.corners[1].compressionM) * params.frontArbRate * uprightFactor;
-    const rArbDelta = (this.corners[2].compressionM - this.corners[3].compressionM) * params.rearArbRate * uprightFactor;
-
-    springForces[0] = clamp(springForces[0] + fArbDelta, 0, 28000);
-    springForces[1] = clamp(springForces[1] - fArbDelta, 0, 28000);
-    springForces[2] = clamp(springForces[2] + rArbDelta, 0, 28000);
-    springForces[3] = clamp(springForces[3] - rArbDelta, 0, 28000);
+    // Only transfer ARB force to wheels that are physically in contact with the ground!
+    if (this.corners[0].inContact || this.corners[1].inContact) {
+      const fArbDelta =
+        (this.corners[0].compressionM - this.corners[1].compressionM) * params.frontArbRate * uprightFactor;
+      if (this.corners[0].inContact) springForces[0] = clamp(springForces[0] + fArbDelta, 0, 75000);
+      if (this.corners[1].inContact) springForces[1] = clamp(springForces[1] - fArbDelta, 0, 75000);
+    }
+    if (this.corners[2].inContact || this.corners[3].inContact) {
+      const rArbDelta =
+        (this.corners[2].compressionM - this.corners[3].compressionM) * params.rearArbRate * uprightFactor;
+      if (this.corners[2].inContact) springForces[2] = clamp(springForces[2] + rArbDelta, 0, 75000);
+      if (this.corners[3].inContact) springForces[3] = clamp(springForces[3] - rArbDelta, 0, 75000);
+    }
 
     // Final vertical tire load Fz = sprung suspension force + unsprung weight on ground
     for (let i = 0; i < 4; i++) {
       const c = this.corners[i];
+      if (!c.inContact) {
+        c.fz = 0;
+        c.chassisForceWorld.zero();
+        continue;
+      }
       const fChassis = springForces[i];
-      const inAir = c.tireDeflectionM <= 0.0005 && c.compressionM <= 0.001;
-      const fz = inAir ? 0 : Math.max(0, fChassis + mU * GRAVITY * Math.max(0, c.groundSample.normal.y));
+      const fz = Math.max(0, fChassis + mU * GRAVITY * Math.max(0, c.groundSample.normal.y));
 
       c.fz = fz;
       c.chassisForceWorld.set(

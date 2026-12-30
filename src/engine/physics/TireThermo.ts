@@ -123,9 +123,9 @@ export class TireThermo {
     wMiddle /= wSum;
     wOuter /= wSum;
 
-    // Fraction of slip power absorbed by rubber surface flash layer (~38% enters tire; rest to asphalt/air)
-    const qSurfTotal = slipPowerW * 0.38;
-    const cSurfZone = 225; // J/°C per tread zone (rapid lock-up flash without overheating normal driving)
+    // Fraction of slip power absorbed by rubber surface flash layer (~14% enters tire; multi-lap thermal buildup)
+    const qSurfTotal = slipPowerW * 0.14;
+    const cSurfZone = 780; // J/°C per tread zone (prevents unrealistic instant overheating spikes)
 
     // 3. Carcass Flexing Hysteresis Heating (amplified when under-inflated)
     const underInflateFlexBoost = 1 + Math.max(0, -psiDelta) * 0.14;
@@ -133,26 +133,26 @@ export class TireThermo {
       input.fz *
       speed *
       (0.008 + input.verticalDeflectionM * 0.65 + Math.abs(input.lateralFlexM) * 1.35) *
-      0.155 *
+      0.055 *
       underInflateFlexBoost;
 
-    // 4. Brake Rotor Thermal Balance (steel ventilated disc: ~6.2 kg, ~480 J/(kg·K) => ~3000 J/°C)
-    const cBrake = 3200;
-    const brakeAirCool = (14 + 3.4 * Math.pow(speed, 0.8)) * (this.brakeTempC - input.ambientTempC);
+    // 4. Brake Rotor Thermal Balance (steel ventilated disc: high thermal mass for multi-lap heat soak)
+    const cBrake = 4800;
+    const brakeAirCool = (8 + 1.9 * Math.pow(speed, 0.8)) * (this.brakeTempC - input.ambientTempC);
     const dTBrake = ((input.brakePowerWatts - brakeAirCool) / cBrake) * dt;
     this.brakeTempC = clamp(this.brakeTempC + dTBrake, input.ambientTempC, 1200);
 
     // Radiant/conductive heat transfer from hot brake rotor through rim into core air
-    const qBrakeToCore = Math.max(0, this.brakeTempC - this.tempCoreC) * 2.1;
+    const qBrakeToCore = Math.max(0, this.brakeTempC - this.tempCoreC) * 0.75;
 
     // 5. Internal Layer Conduction (Surface <-> Carcass <-> Core Air)
     const avgSurf = (this.tempInnerC + this.tempMiddleC + this.tempOuterC) / 3;
-    const kSurfToCarcass = 23.0; // W/°C per zone
-    const kCarcassToCore = 22.0; // W/°C
+    const kSurfToCarcass = 8.5; // W/°C per zone
+    const kCarcassToCore = 6.5; // W/°C
 
     // External cooling: convection (velocity-dependent) + track asphalt conduction (load-dependent)
-    const hAir = 8.0 + 2.6 * Math.pow(speed, 0.78); // W/°C per zone
-    const hTrack = 14.5 * fzNorm; // W/°C per zone
+    const hAir = 2.6 + 0.78 * Math.pow(speed, 0.75); // W/°C per zone
+    const hTrack = 4.2 * fzNorm; // W/°C per zone
 
     // Update IMO surface zones
     const updateZone = (tZone: number, weight: number): number => {
@@ -161,7 +161,7 @@ export class TireThermo {
       const qAir = (tZone - input.ambientTempC) * hAir;
       const qTrack = (tZone - input.trackTempC) * hTrack;
       // Lateral blending between neighboring tread zones
-      const qBlend = (tZone - avgSurf) * 4.5;
+      const qBlend = (tZone - avgSurf) * 2.2;
       return clamp(tZone + ((qIn - qCondInt - qAir - qTrack - qBlend) / cSurfZone) * dt, input.ambientTempC - 5, 210);
     };
 
@@ -172,11 +172,11 @@ export class TireThermo {
     const newAvgSurf = (this.tempInnerC + this.tempMiddleC + this.tempOuterC) / 3;
     const qSurfFromAll = (newAvgSurf - this.tempCarcassC) * (kSurfToCarcass * 3);
     const qCarcassToCore = (this.tempCarcassC - this.tempCoreC) * kCarcassToCore;
-    const qCarcassAir = (this.tempCarcassC - input.ambientTempC) * (6.0 + 1.2 * Math.pow(speed, 0.7));
+    const qCarcassAir = (this.tempCarcassC - input.ambientTempC) * (1.8 + 0.38 * Math.pow(speed, 0.7));
 
-    // Bulk carcass & core air thermal masses
-    const cCarcass = 2400; // J/°C
-    const cCore = 620; // J/°C (sealed internal gas + inner liner)
+    // Bulk carcass & core air thermal masses (calibrated for multi-lap heat buildup & retention on straights)
+    const cCarcass = 7800; // J/°C
+    const cCore = 2400; // J/°C (sealed internal gas + inner liner)
 
     this.tempCarcassC = clamp(
       this.tempCarcassC + ((qHysteresis + qSurfFromAll - qCarcassToCore - qCarcassAir) / cCarcass) * dt,
@@ -184,7 +184,7 @@ export class TireThermo {
       165,
     );
 
-    const qCoreRimCool = (this.tempCoreC - input.ambientTempC) * (0.85 + 0.14 * Math.pow(speed, 0.7));
+    const qCoreRimCool = (this.tempCoreC - input.ambientTempC) * (0.30 + 0.05 * Math.pow(speed, 0.7));
     this.tempCoreC = clamp(
       this.tempCoreC + ((qCarcassToCore + qBrakeToCore - qCoreRimCool) / cCore) * dt,
       input.ambientTempC - 5,

@@ -10,7 +10,7 @@ import { EngineLogger } from '../core/Logger';
 export type IBLUpdateMode = 'immediate' | 'debounced' | 'defer';
 
 const IBL_DEBOUNCE_MS = 320;
-const IBL_MAP_SIZE = 128;
+const IBL_MAP_SIZE = 64;
 
 function getSkyIBLSignature(params: WorldEnvironmentParams): string {
   return [
@@ -86,12 +86,13 @@ export class EnvironmentSystem {
     this.sky.sync(params, lighting);
     this.clouds.sync(params, lighting);
     this.heightFog.sync(params, lighting);
+    this.pipeline.setHorizonColor(lighting.horizonColor);
     this.pipeline.applyEnvironment(params);
 
-    // Sync ambient hemisphere fill
+    // Sync ambient hemisphere fill (balanced so direct sun vs shadow contrast feels RT-like)
     this.hemiLight.color.copy(lighting.hemiSkyColor);
-    this.hemiLight.groundColor.copy(lighting.hemiGroundColor);
-    this.hemiLight.intensity = 0.52 * params.iblIntensity;
+    this.hemiLight.groundColor.copy(lighting.hemiGroundColor).multiplyScalar(0.82);
+    this.hemiLight.intensity = 0.42 * params.iblIntensity;
 
     // Sync primary sun DirectionalLight & shadow configuration
     if (sunLightNode) {
@@ -189,6 +190,18 @@ export class EnvironmentSystem {
   public update(dt: number, camera: THREE.Camera): void {
     this.sky.followCamera(camera);
     this.clouds.update(dt, camera);
+  }
+
+  public computeCloudsFrame(camera: THREE.Camera): void {
+    this.clouds.computeFrame(this.renderer, camera);
+  }
+
+  public resize(width: number, height: number): void {
+    this.clouds.resize(width, height);
+  }
+
+  public renderCloudShadowMap(anchorPos: THREE.Vector3, force = false): void {
+    this.clouds.renderShadowMap(this.renderer, anchorPos, force);
   }
 
   public getLastParams(): WorldEnvironmentParams | null {

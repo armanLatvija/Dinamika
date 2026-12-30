@@ -23,6 +23,7 @@ export class TrackNode extends SceneNode {
 
   private readonly contentGroup: THREE.Group;
   private terrainParamsProvider: () => TerrainParams;
+  private rubberDebugActive = false;
 
   constructor(
     name = 'Dinamika Prototype Circuit',
@@ -62,6 +63,16 @@ export class TrackNode extends SceneNode {
     this.contentGroup.add(foliageGroup);
 
     this.tagObject3D();
+  }
+
+  public setRubberDebugMode(enabled: boolean): void {
+    // Visual-only overlay is driven directly by ACTIVE_TRACK_RUBBER_SYSTEM.uDebugOverlay inside
+    // the original asphalt PBR material — never swap materials or replace textures.
+    this.rubberDebugActive = enabled;
+  }
+
+  public isRubberDebugActive(): boolean {
+    return this.rubberDebugActive;
   }
 
   public updateParams(patch: Partial<TrackParams>, rebuild = true): void {

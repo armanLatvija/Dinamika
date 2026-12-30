@@ -57,7 +57,7 @@ export const BMW_M4_GT3_SPEC = {
   redlineRpm: 7250,
   peakTorqueRefNm: 650,
   peakTorqueRefRpm: 4800,
-  upshiftRpm: 6950,
+  upshiftRpm: 6750,
   downshiftRpm: 4300,
   shiftCutTimeSec: 0.055,
   drivetrainEfficiency: 0.9,
@@ -174,4 +174,7 @@ export const DEFAULT_BMW_M4_GT3_PARAMS: VehiclePhysicsParams = {
   tcEnabled: true,
   tcLevel: 4,
   steerAssist: 0.55,
+  steeringSmoothing: 0.45,
+  throttleSmoothing: 0.35,
+  brakeSmoothing: 0.30,
 };

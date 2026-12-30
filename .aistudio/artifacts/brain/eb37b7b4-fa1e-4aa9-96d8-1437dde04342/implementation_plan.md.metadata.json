@@ -1,0 +1,6 @@
+{
+  "summary":  "Implementation plan for Dinamika Engine's true 6-DOF airborne & impact physics overhaul, Unified Multi-Discipline Proving Ground with live tire-carved 3D soft-surface ruts and wheel sink physics, hybrid AI + TSL PBR surface materials, true 3D raymarched volumetric cloud shadows across vehicle and terrain, WebGPU GTAO with deep under-car contact occlusion, and tuned cinematic lighting presets.",
+  "updatedAt":  "2026-12-29T15:54:18.731883730Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

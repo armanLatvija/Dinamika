@@ -107,6 +107,7 @@ export const EditorLayout: React.FC = () => {
             playState={state.playState}
             shadingMode={state.shadingMode}
             gridVisible={state.gridVisible}
+            rubberOverlayEnabled={state.rubberOverlayEnabled}
             flySpeed={state.flySpeed}
             stats={state.stats}
             vehicleTelemetry={state.vehicleTelemetry}

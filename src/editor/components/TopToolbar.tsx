@@ -43,7 +43,9 @@ interface TopToolbarProps {
 
 const PRESET_LIST: AtmospherePresetName[] = [
   'Golden Hour',
+  'Alpine Noon',
   'Clear Noon',
+  'Rally Storm',
   'Baltic Overcast',
   'Dawn Mist',
   'Twilight',

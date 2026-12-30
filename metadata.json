@@ -1,0 +1,6 @@
+{
+  "name": "Dinamika Engine",
+  "description": "3D WebGPU vehicle physics, track builder, and scene editor.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

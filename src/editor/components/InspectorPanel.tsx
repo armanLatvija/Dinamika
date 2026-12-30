@@ -8,6 +8,7 @@ import {
   Flag,
   Gauge,
   Globe,
+  Layers,
   Lightbulb,
   Mountain,
   Move3D,
@@ -18,6 +19,7 @@ import {
   Sliders,
   Sparkles,
   Sun,
+  Volume2,
   Wind,
   Zap,
 } from 'lucide-react';
@@ -35,6 +37,7 @@ import {
   SceneNode,
   ShadowMapSize,
   ShadowTypeMode,
+  SmokeQuality,
   TerrainNode,
   TerrainParams,
   ToneMappingMode,
@@ -56,13 +59,16 @@ interface InspectorPanelProps {
 
 const PRESETS: AtmospherePresetName[] = [
   'Golden Hour',
+  'Alpine Noon',
   'Clear Noon',
+  'Rally Storm',
   'Baltic Overcast',
   'Dawn Mist',
   'Twilight',
 ];
 
 const CLOUD_QUALITIES: CloudQuality[] = ['low', 'medium', 'high'];
+const SMOKE_QUALITIES: SmokeQuality[] = ['low', 'medium', 'high', 'ultra'];
 const SHADOW_MAP_SIZES: ShadowMapSize[] = [512, 1024, 2048, 4096];
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
@@ -349,6 +355,46 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             onChange={(shadowNormalBias) => previewEnv({ shadowNormalBias })}
             onCommit={(shadowNormalBias) => commitEnv({ shadowNormalBias })}
           />
+          <div className="flex items-center justify-between pt-1.5 border-t border-[#222834]">
+            <span className="text-[10.5px] text-[#9aa3b2]">WebGPU GTAO</span>
+            <input
+              type="checkbox"
+              checked={env.gtaoEnabled}
+              onChange={(e) => applyDiscreteEnv({ gtaoEnabled: e.target.checked })}
+              className="accent-amber-500 w-3 h-3 cursor-pointer"
+            />
+          </div>
+          <SliderField
+            label="GTAO Intensity"
+            value={env.gtaoIntensity}
+            min={0.1}
+            max={2.2}
+            step={0.05}
+            onDragStart={startEnvDrag}
+            onChange={(gtaoIntensity) => previewEnv({ gtaoIntensity })}
+            onCommit={(gtaoIntensity) => commitEnv({ gtaoIntensity })}
+          />
+          <SliderField
+            label="GTAO Radius"
+            value={env.gtaoRadius}
+            min={0.2}
+            max={2.2}
+            step={0.05}
+            suffix="m"
+            onDragStart={startEnvDrag}
+            onChange={(gtaoRadius) => previewEnv({ gtaoRadius })}
+            onCommit={(gtaoRadius) => commitEnv({ gtaoRadius })}
+          />
+          <SliderField
+            label="Under-Car Contact AO"
+            value={env.contactShadowStrength}
+            min={0}
+            max={1}
+            step={0.02}
+            onDragStart={startEnvDrag}
+            onChange={(contactShadowStrength) => previewEnv({ contactShadowStrength })}
+            onCommit={(contactShadowStrength) => commitEnv({ contactShadowStrength })}
+          />
         </CollapsibleSection>
 
         <CollapsibleSection
@@ -522,6 +568,238 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             onChange={(fogBaseHeight) => previewEnv({ fogBaseHeight })}
             onCommit={(fogBaseHeight) => commitEnv({ fogBaseHeight })}
           />
+          <SliderField
+            label="Aerial Haze"
+            value={env.aerialHazeStrength}
+            min={0}
+            max={0.85}
+            step={0.02}
+            onDragStart={startEnvDrag}
+            onChange={(aerialHazeStrength) => previewEnv({ aerialHazeStrength })}
+            onCommit={(aerialHazeStrength) => commitEnv({ aerialHazeStrength })}
+          />
+          <SliderField
+            label="Mud Puddle Wetness"
+            value={env.mudWetness}
+            min={0}
+            max={1}
+            step={0.02}
+            onDragStart={startEnvDrag}
+            onChange={(mudWetness) => previewEnv({ mudWetness })}
+            onCommit={(mudWetness) => commitEnv({ mudWetness })}
+          />
+        </CollapsibleSection>
+
+        <CollapsibleSection
+          title="Reflections"
+          icon={<Sparkles className="w-3 h-3" />}
+        >
+          <div className="flex items-center justify-between mb-1">
+            <span className="text-[10.5px] text-[#9aa3b2]">Dynamic Car Reflection Probe</span>
+            <input
+              type="checkbox"
+              checked={env.carReflectionProbeEnabled ?? true}
+              onChange={(e) => applyDiscreteEnv({ carReflectionProbeEnabled: e.target.checked })}
+              className="accent-amber-500 w-3 h-3 cursor-pointer"
+            />
+          </div>
+          {(env.carReflectionProbeEnabled ?? true) && (
+            <SliderField
+              label="Probe Intensity"
+              value={env.carReflectionIntensity ?? 1.15}
+              min={0}
+              max={2.5}
+              step={0.05}
+              onDragStart={startEnvDrag}
+              onChange={(carReflectionIntensity) => previewEnv({ carReflectionIntensity })}
+              onCommit={(carReflectionIntensity) => commitEnv({ carReflectionIntensity })}
+            />
+          )}
+          <div className="flex items-center justify-between pt-1.5 mt-1 border-t border-[#222834]">
+            <span className="text-[10.5px] text-[#9aa3b2]">Ray Tracing Reflections (Car 360°)</span>
+            <input
+              type="checkbox"
+              checked={env.rayTracedReflectionsEnabled ?? false}
+              onChange={(e) => applyDiscreteEnv({ rayTracedReflectionsEnabled: e.target.checked })}
+              className="accent-amber-500 w-3 h-3 cursor-pointer"
+            />
+          </div>
+          {env.rayTracedReflectionsEnabled && (
+            <SliderField
+              label="RT Reflection Boost"
+              value={env.rayTracedReflectionsStrength ?? 0.65}
+              min={0}
+              max={1.5}
+              step={0.05}
+              onDragStart={startEnvDrag}
+              onChange={(rayTracedReflectionsStrength) => previewEnv({ rayTracedReflectionsStrength })}
+              onCommit={(rayTracedReflectionsStrength) => commitEnv({ rayTracedReflectionsStrength })}
+            />
+          )}
+          <div className="text-[9.5px] text-[#7f899a] leading-snug pt-1">
+            Dynamic 360° off-screen probe on the car body, glass &amp; rims (reflects surroundings not visible in the camera view).
+          </div>
+        </CollapsibleSection>
+
+        <CollapsibleSection
+          title="Tire Smoke & Kickup FX"
+          icon={<Wind className="w-3 h-3" />}
+          rightSlot={
+            <input
+              type="checkbox"
+              checked={env.particlesEnabled}
+              onChange={(e) => applyDiscreteEnv({ particlesEnabled: e.target.checked })}
+              className="accent-amber-500 w-3 h-3 cursor-pointer"
+            />
+          }
+        >
+          <div className="flex items-center justify-between mb-1">
+            <span className="text-[10.5px] text-[#9aa3b2]">Smoke Quality</span>
+            <div className="flex gap-0.5 bg-[#0e1117] p-0.5 rounded-[3px] border border-[#252b37]">
+              {SMOKE_QUALITIES.map((q) => (
+                <button
+                  key={q}
+                  onClick={() => applyDiscreteEnv({ particleQuality: q })}
+                  className={`px-1.5 py-0.5 rounded-[2px] text-[9px] uppercase font-semibold transition-colors ${
+                    env.particleQuality === q
+                      ? 'bg-amber-500 text-[#0c0e12]'
+                      : 'text-[#8e98aa] hover:text-white'
+                  }`}
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+          </div>
+          <SliderField
+            label="Amount"
+            value={env.particleAmount}
+            min={0}
+            max={2.5}
+            step={0.05}
+            onDragStart={startEnvDrag}
+            onChange={(particleAmount) => previewEnv({ particleAmount })}
+            onCommit={(particleAmount) => commitEnv({ particleAmount })}
+          />
+          <SliderField
+            label="Smoke Density"
+            value={env.particleDensity}
+            min={0.2}
+            max={2.5}
+            step={0.05}
+            onDragStart={startEnvDrag}
+            onChange={(particleDensity) => previewEnv({ particleDensity })}
+            onCommit={(particleDensity) => commitEnv({ particleDensity })}
+          />
+          <div className="flex items-center justify-between pt-1 border-t border-[#222834]">
+            <span className="text-[10.5px] text-[#9aa3b2]">3D Volumetric Fluid Smoke</span>
+            <input
+              type="checkbox"
+              checked={env.volumetricSmokeEnabled ?? false}
+              onChange={(e) => applyDiscreteEnv({ volumetricSmokeEnabled: e.target.checked })}
+              className="accent-amber-500 w-3 h-3 cursor-pointer"
+            />
+          </div>
+          <div className="flex items-center justify-between pt-1 border-t border-[#222834]">
+            <span className="text-[10.5px] text-[#9aa3b2]">Cast Shadows</span>
+            <input
+              type="checkbox"
+              checked={env.particleCastShadows}
+              onChange={(e) => applyDiscreteEnv({ particleCastShadows: e.target.checked })}
+              className="accent-amber-500 w-3 h-3 cursor-pointer"
+            />
+          </div>
+        </CollapsibleSection>
+
+        <CollapsibleSection
+          title="Deformable Rut Subdivision"
+          icon={<Layers className="w-3 h-3" />}
+        >
+          <div className="flex items-center justify-between mb-1">
+            <span className="text-[10.5px] text-[#9aa3b2]">Adaptive Detail</span>
+            <div className="flex gap-0.5 bg-[#0e1117] p-0.5 rounded-[3px] border border-[#252b37]">
+              {CLOUD_QUALITIES.map((q) => (
+                <button
+                  key={q}
+                  onClick={() => applyDiscreteEnv({ rutSubdivisionQuality: q })}
+                  className={`px-2 py-0.5 rounded-[2px] text-[9.5px] uppercase font-semibold transition-colors ${
+                    env.rutSubdivisionQuality === q
+                      ? 'bg-amber-500 text-[#0c0e12]'
+                      : 'text-[#8e98aa] hover:text-white'
+                  }`}
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="text-[10px] text-[#7f899a] leading-snug mb-1.5">
+            {env.rutSubdivisionQuality === 'high'
+              ? 'Quadtree refines carved ruts to ~9 cm 3D vertices while keeping smooth ground coarse.'
+              : env.rutSubdivisionQuality === 'medium'
+                ? 'Balanced quadtree refines carved ruts to ~18 cm 3D vertices.'
+                : 'Lightweight quadtree refines carved ruts to ~36 cm 3D vertices.'}
+          </div>
+          <button
+            onClick={() => engineRef.current?.clearSoftSurfaceRuts()}
+            className="w-full h-6 px-2 rounded-[3px] bg-[#171c26] hover:bg-[#1f2633] border border-[#283040] text-[10.5px] text-[#d5dce8] flex items-center justify-center gap-1.5 transition-colors"
+          >
+            <RotateCcw className="w-3 h-3 text-amber-400" />
+            Reset Carved 3D Ruts
+          </button>
+        </CollapsibleSection>
+
+        <CollapsibleSection
+          title="Engine Audio & 8D Acoustics"
+          icon={<Volume2 className="w-3 h-3" />}
+          rightSlot={
+            <input
+              type="checkbox"
+              checked={env.audioEnabled}
+              onChange={(e) => applyDiscreteEnv({ audioEnabled: e.target.checked })}
+              className="accent-amber-500 w-3 h-3 cursor-pointer"
+            />
+          }
+        >
+          <SliderField
+            label="Master Volume"
+            value={env.audioVolume}
+            min={0}
+            max={1.5}
+            step={0.02}
+            onDragStart={startEnvDrag}
+            onChange={(audioVolume) => previewEnv({ audioVolume })}
+            onCommit={(audioVolume) => commitEnv({ audioVolume })}
+          />
+          <SliderField
+            label="Exhaust Acoustics"
+            value={env.exhaustAcoustics}
+            min={0}
+            max={1.5}
+            step={0.02}
+            onDragStart={startEnvDrag}
+            onChange={(exhaustAcoustics) => previewEnv({ exhaustAcoustics })}
+            onCommit={(exhaustAcoustics) => commitEnv({ exhaustAcoustics })}
+          />
+          <div className="flex items-center justify-between pt-1 border-t border-[#222834]">
+            <span className="text-[10.5px] text-[#9aa3b2]">8D Spatial Audio (HRTF)</span>
+            <input
+              type="checkbox"
+              checked={env.audio8DEnabled}
+              onChange={(e) => applyDiscreteEnv({ audio8DEnabled: e.target.checked })}
+              className="accent-amber-500 w-3 h-3 cursor-pointer"
+            />
+          </div>
+          <SliderField
+            label="8D Surround Depth"
+            value={env.audio8DIntensity}
+            min={0}
+            max={1.2}
+            step={0.02}
+            onDragStart={startEnvDrag}
+            onChange={(audio8DIntensity) => previewEnv({ audio8DIntensity })}
+            onCommit={(audio8DIntensity) => commitEnv({ audio8DIntensity })}
+          />
         </CollapsibleSection>
 
         <CollapsibleSection title="Post-Processing (Pipeline)" icon={<Sparkles className="w-3 h-3" />}>
@@ -584,6 +862,26 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             onDragStart={startEnvDrag}
             onChange={(bloomRadius) => previewEnv({ bloomRadius })}
             onCommit={(bloomRadius) => commitEnv({ bloomRadius })}
+          />
+          <SliderField
+            label="Contrast"
+            value={env.contrast}
+            min={0.88}
+            max={1.22}
+            step={0.01}
+            onDragStart={startEnvDrag}
+            onChange={(contrast) => previewEnv({ contrast })}
+            onCommit={(contrast) => commitEnv({ contrast })}
+          />
+          <SliderField
+            label="Saturation"
+            value={env.saturation}
+            min={0.7}
+            max={1.4}
+            step={0.02}
+            onDragStart={startEnvDrag}
+            onChange={(saturation) => previewEnv({ saturation })}
+            onCommit={(saturation) => commitEnv({ saturation })}
           />
           <SliderField
             label="Vignette"
@@ -1078,6 +1376,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           }}
           onCommit={commitTerrain}
         />
+        {terrainNode.params.mode === 'proving_ground' && (
+          <button
+            onClick={() => engineRef.current?.clearSoftSurfaceRuts()}
+            className="w-full h-7 mt-1.5 rounded-[3px] bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 text-[10.5px] font-medium flex items-center justify-center gap-1.5 transition-colors"
+          >
+            <RotateCcw className="w-3 h-3" />
+            Smooth Soft-Surface Ruts
+          </button>
+        )}
       </CollapsibleSection>
     );
   };
@@ -1316,6 +1623,33 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             step={0.05}
             onChange={(steerAssist) => preview({ steerAssist })}
             onCommit={(steerAssist) => commit({ steerAssist })}
+          />
+          <SliderField
+            label="Steering Smoothing"
+            value={p.steeringSmoothing}
+            min={0}
+            max={1}
+            step={0.05}
+            onChange={(steeringSmoothing) => preview({ steeringSmoothing })}
+            onCommit={(steeringSmoothing) => commit({ steeringSmoothing })}
+          />
+          <SliderField
+            label="Throttle Smoothing"
+            value={p.throttleSmoothing}
+            min={0}
+            max={1}
+            step={0.05}
+            onChange={(throttleSmoothing) => preview({ throttleSmoothing })}
+            onCommit={(throttleSmoothing) => commit({ throttleSmoothing })}
+          />
+          <SliderField
+            label="Brake Smoothing"
+            value={p.brakeSmoothing}
+            min={0}
+            max={1}
+            step={0.05}
+            onChange={(brakeSmoothing) => preview({ brakeSmoothing })}
+            onCommit={(brakeSmoothing) => commit({ brakeSmoothing })}
           />
         </CollapsibleSection>
 

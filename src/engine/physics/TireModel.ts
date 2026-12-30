@@ -1,5 +1,7 @@
 import { DEG2RAD, clamp, smoothstep } from './PhysicsMath.ts';
 import { BMW_M4_GT3_SPEC } from './BMWM4GT3Preset.ts';
+import type { SurfaceType } from './PhysicsTypes.ts';
+import { SURFACE_PHYSICS_PROFILES } from './SurfacePhysics.ts';
 
 export interface TireSolveInput {
   dt: number;
@@ -11,7 +13,8 @@ export interface TireSolveInput {
   camberRad: number; // rad live camber angle (negative = top leaned in)
   casterRad: number; // rad caster angle
   sideSign: number; // +1 = left wheel, -1 = right wheel
-  surfaceGrip: number; // track surface multiplier (1.0 asphalt, ~0.88 curb, ~0.52 gravel, ~0.44 grass)
+  surface: SurfaceType; // active terrain discipline
+  surfaceGrip: number; // track surface multiplier (1.0 asphalt, ~0.88 curb, ~0.64 gravel, ~0.50 sand, ~0.40 mud)
   baseMu: number; // nominal peak mu at Fz0 (~1.44 Pirelli DHF)
   gripMultiplier: number; // user setup multiplier
   loadSensitivity: number; // mu drop per dfz (~0.14)
@@ -146,8 +149,14 @@ export class TireModel {
       };
     }
 
-    // 1. Relaxation lengths & carcass stiffness (modulated by live hot PSI)
-    const sigmaY = clamp(input.relaxationLengthM / Math.max(0.65, input.carcassStiffnessScale), 0.14, 0.72);
+    const surfProf = SURFACE_PHYSICS_PROFILES[input.surface];
+
+    // 1. Relaxation lengths & carcass stiffness (modulated by live hot PSI + loose soil compliance)
+    const sigmaY = clamp(
+      (input.relaxationLengthM * surfProf.relaxationScale) / Math.max(0.65, input.carcassStiffnessScale),
+      0.14,
+      1.15,
+    );
     const sigmaX = sigmaY * 0.65;
 
     // Exact first-order exponential transient relaxation length integration (Bernard & Clover):
@@ -173,6 +182,12 @@ export class TireModel {
     const camberOptLoss = Math.abs(camberDeg + 3.2) * 0.008;
     const camberGripFactor = clamp(1.02 - camberOptLoss, 0.9, 1.025);
 
+    // Loose-surface braking wedge (gravel/sand piles ahead of a sliding/locked tire under braking)
+    const isBrakingSlip = kappaEff < -0.10 && input.vxWheel > 1.5;
+    const wedgeBoost = isBrakingSlip
+      ? 1.0 + surfProf.brakingWedgeBoost * smoothstep(0.10, 0.55, Math.abs(kappaEff))
+      : 1.0;
+
     const muEffective =
       muLoad *
       input.surfaceGrip *
@@ -182,21 +197,30 @@ export class TireModel {
       input.muWear *
       camberGripFactor;
 
-    const Dx = fz * muEffective * 1.02; // longitudinal slick peak
-    const Dy = fz * muEffective; // lateral slick peak
+    const Dx = fz * muEffective * 1.02 * wedgeBoost; // longitudinal peak (+ braking wedge on loose soil)
+    const Dy = fz * muEffective; // lateral peak
 
-    // 3. Combined Slip Friction Ellipse (normalized slip vector)
-    const sx = kappaEff / KAPPA_PEAK;
-    const sy = alphaEff / ALPHA_PEAK;
+    // 3. Combined Slip Friction Ellipse using per-surface Pacejka curves
+    const sx = kappaEff / surfProf.kappaPeak;
+    const sy = alphaEff / surfProf.alphaPeak;
     const sComb = Math.sqrt(sx * sx + sy * sy);
 
     let fx = 0;
     let fy = 0;
 
     if (sComb > 1e-6) {
-      // Shared normalized slip magnitude evaluated against Magic Formula curves
-      const magX = magicFormulaNormalized(sComb * KAPPA_PEAK, MF_BX, MF_CX, MF_EX);
-      const magY = magicFormulaNormalized(sComb * ALPHA_PEAK, MF_BY, MF_CY, MF_EY);
+      const magX = magicFormulaNormalized(
+        sComb * surfProf.kappaPeak,
+        surfProf.Bx,
+        surfProf.Cx,
+        surfProf.Ex,
+      );
+      const magY = magicFormulaNormalized(
+        sComb * surfProf.alphaPeak,
+        surfProf.By,
+        surfProf.Cy,
+        surfProf.Ey,
+      );
 
       fx = (sx / sComb) * Dx * magX;
       fy = -(sy / sComb) * Dy * magY; // opposes positive lateral slip velocity (+X left)
@@ -225,7 +249,7 @@ export class TireModel {
     }
 
     // 6. Self-Aligning Torque Mz = -(pneumaticTrail + mechanicalTrail) * Fy
-    const alphaRatio = Math.abs(alphaEff) / ALPHA_PEAK;
+    const alphaRatio = Math.abs(alphaEff) / surfProf.alphaPeak;
     const pneumaticTrail = 0.038 * Math.exp(-Math.pow(alphaRatio, 1.6)) * (1 - 0.35 * Math.min(1, Math.abs(kappaEff) / 0.25));
     const mechanicalTrail = r * Math.tan(Math.max(0, input.casterRad)) * 0.42;
     const mz = -(pneumaticTrail + mechanicalTrail) * fy;

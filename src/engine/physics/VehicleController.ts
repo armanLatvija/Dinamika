@@ -5,6 +5,7 @@ import {
   RAD2DEG,
   Vec3,
   clamp,
+  lerp,
 } from './PhysicsMath.ts';
 import { BMW_M4_GT3_SPEC, DEFAULT_BMW_M4_GT3_PARAMS } from './BMWM4GT3Preset.ts';
 import { RigidBody } from './RigidBody.ts';
@@ -14,6 +15,11 @@ import { TireThermo } from './TireThermo.ts';
 import { AeroSystem } from './Aero.ts';
 import { DrivetrainSystem } from './Drivetrain.ts';
 import { SoftBodyCrashSystem } from './SoftBodyCrash.ts';
+import {
+  SURFACE_PHYSICS_PROFILES,
+  computeAquaplaningFactor,
+  stepTireMudClogging,
+} from './SurfacePhysics.ts';
 import type {
   BoundaryQueryFn,
   CornerId,
@@ -22,6 +28,7 @@ import type {
   GroundSample,
   ImpactEvent,
   ObstacleQueryFn,
+  SoftSurfaceCarveFn,
   SurfaceType,
   VehicleInput,
   VehiclePhysicsParams,
@@ -68,6 +75,7 @@ export class VehicleController {
   private groundQuery: GroundQueryFn;
   private boundaryQuery: BoundaryQueryFn | null = null;
   private obstacleQuery: ObstacleQueryFn | null = null;
+  private softSurfaceCarve: SoftSurfaceCarveFn | null = null;
 
   private steerRoadAngleRad = 0;
   private lastTotalMz = 0;
@@ -78,6 +86,8 @@ export class VehicleController {
   private prevThermalMults: [number, number, number, number] = [1, 1, 1, 1];
   private prevPressureMults: [number, number, number, number] = [1, 1, 1, 1];
   private prevWearMults: [number, number, number, number] = [1, 1, 1, 1];
+  private wheelMudClogs: [number, number, number, number] = [0, 0, 0, 0];
+  private effectiveVertStiffScales: [number, number, number, number] = [1, 1, 1, 1];
 
   private accumulator = 0;
   private lastSubstepsPerSec = PHYSICS_HZ;
@@ -87,6 +97,9 @@ export class VehicleController {
   private damageLevel = 0;
   private lastLongG = 0;
   private lastLatG = 0;
+  private prevAnyWheelInContact = true;
+  private prevVertVelY = 0;
+  private landingImpactG = 0;
 
   // Interpolation states
   private readonly prevOriginPos = new Vec3();
@@ -153,6 +166,10 @@ export class VehicleController {
     this.obstacleQuery = fn;
   }
 
+  setSoftSurfaceCarve(fn: SoftSurfaceCarveFn | null): void {
+    this.softSurfaceCarve = fn;
+  }
+
   updateParams(patch: Partial<VehiclePhysicsParams>): void {
     this.params = { ...this.params, ...patch };
     const sprungMass = Math.max(
@@ -214,6 +231,8 @@ export class VehicleController {
       this.prevThermalMults[i] = this.params.tireWarmers ? 1.0 : 0.82;
       this.prevPressureMults[i] = 1.0;
       this.prevWearMults[i] = 1.0;
+      this.wheelMudClogs[i] = 0;
+      this.effectiveVertStiffScales[i] = this.prevVertStiffScales[i];
     }
 
     this.drivetrain.reset();
@@ -224,6 +243,9 @@ export class VehicleController {
     this.damageLevel = 0;
     this.lastLongG = 0;
     this.lastLatG = 0;
+    this.prevAnyWheelInContact = true;
+    this.prevVertVelY = 0;
+    this.landingImpactG = 0;
 
     this.syncOriginFromCoM(this.currOriginPos);
     this.prevOriginPos.copy(this.currOriginPos);
@@ -315,11 +337,14 @@ export class VehicleController {
           ? MAX_STEER_RAD * (0.24 + 0.76 * (1 / (1 + speedAbs * (0.018 + assist * 0.065))))
           : MAX_STEER_RAD;
       const targetSteer = clamp(input.steer, -1, 1) * maxSteer;
+      const smooth = clamp(this.params.steeringSmoothing ?? 0.45, 0, 1);
+      const turnInRate = lerp(18.0, 2.2, smooth);
+      const returnRate = lerp(24.0, 3.8, smooth);
       const satReturnBoost = Math.abs(this.lastTotalMz) * 0.004;
       const rate =
         Math.abs(targetSteer) > Math.abs(this.steerRoadAngleRad)
-          ? 4.6
-          : 7.2 + satReturnBoost;
+          ? turnInRate
+          : returnRate + satReturnBoost;
       this.steerRoadAngleRad += (targetSteer - this.steerRoadAngleRad) * Math.min(1, rate * dt);
     }
 
@@ -335,7 +360,10 @@ export class VehicleController {
     for (let i = 0; i < 4; i++) {
       this.sLocalPt.set(cornerXZ[i][0], 0, cornerXZ[i][1]);
       const wp = this.body.localToWorldPoint(this.sLocalPt);
-      groundSamples.push(this.groundQuery(wp.x, wp.z));
+      const gs = this.groundQuery(wp.x, wp.z);
+      groundSamples.push(gs);
+      const surfProf = SURFACE_PHYSICS_PROFILES[gs.surface];
+      this.effectiveVertStiffScales[i] = this.prevVertStiffScales[i] * surfProf.verticalStiffnessMult;
     }
 
     // 2. Solve Double-Wishbone Suspension, ARBs, 4-Way Dampers & Compliant Vertical Tire Sidewall
@@ -344,25 +372,43 @@ export class VehicleController {
       this.body,
       this.params,
       this.steerRoadAngleRad,
-      this.prevVertStiffScales,
+      this.effectiveVertStiffScales,
       groundSamples as [GroundSample, GroundSample, GroundSample, GroundSample],
     );
 
-    // 3. Apply Gravity (total mass including unsprung weight for accurate static equilibrium)
-    const totalW = this.params.mass * GRAVITY;
-    this.sGravity.set(0, -totalW, 0);
-    // Gravity acts strictly at total CoM (which matches body.position!)
+    // Apply subtle bent-toe/camber alignment damage when primary IK chassis rails crush past 22%
+    if (this.params.damageEnabled) {
+      const alignDmg = this.softBody.getCornerAlignmentDamage();
+      for (let i = 0; i < 4; i++) {
+        const c = this.suspension.corners[i];
+        c.steerTotalRad += alignDmg[i].toeRad;
+        c.camberRad += alignDmg[i].camberRad;
+      }
+    }
+
+    // 3. Apply exact sprung-mass Gravity so freefall acceleration is strictly 9.81 m/s² (1.000G)
+    // and grounded suspension equilibrium matches sum(fSusp) = sprungMass * g while tire Fz = fSusp + mU * g
+    const sprungWeightN = this.body.mass * GRAVITY;
+    this.sGravity.set(0, -sprungWeightN, 0);
     this.body.addForceWorld(this.sGravity);
 
-    // Apply suspension forces (spring + damper + ARB + unsprung mass offset already balanced)
-    const mU = BMW_M4_GT3_SPEC.unsprungMassPerCornerKg;
+    // Apply contact-gated suspension forces (airborne wheels exert ZERO force on the chassis!)
+    let anyWheelInContact = false;
     for (let i = 0; i < 4; i++) {
       const c = this.suspension.corners[i];
-      // Add unsprung vertical reaction upward so total steady-state sum(Fz) === totalMass * g
+      if (!c.inContact) continue;
+      anyWheelInContact = true;
       this.sForceWorld.copy(c.chassisForceWorld);
-      this.sForceWorld.y += mU * GRAVITY * Math.max(0, c.groundSample.normal.y);
       this.body.addForceAtWorldPoint(this.sForceWorld, c.contactPointWorld);
     }
+
+    if (!this.prevAnyWheelInContact && anyWheelInContact && this.prevVertVelY < -1.4) {
+      this.landingImpactG = Math.max(this.landingImpactG, clamp(-this.prevVertVelY / 4.2, 0.2, 3.5));
+    } else {
+      this.landingImpactG = Math.max(0, this.landingImpactG - dt * 5.2);
+    }
+    this.prevAnyWheelInContact = anyWheelInContact;
+    this.prevVertVelY = this.body.linearVelocity.y;
 
     // 4. Pitch / Rake-Sensitive GT3 Aerodynamics
     const frontRhM = (this.suspension.corners[0].rideHeightM + this.suspension.corners[1].rideHeightM) * 0.5;
@@ -391,7 +437,7 @@ export class VehicleController {
       this.prevBrakeFades,
     );
 
-    // 6. Per-Wheel Compliant MF-Tyre Pacejka + Multi-Layer Thermodynamics
+    // 6. Per-Wheel Compliant MF-Tyre Pacejka + Multi-Layer Thermodynamics + Soft-Surface Terramechanics
     const tireFx: [number, number, number, number] = [0, 0, 0, 0];
     const tireFy: [number, number, number, number] = [0, 0, 0, 0];
     const wheelLoadedRadii: [number, number, number, number] = [0, 0, 0, 0];
@@ -400,7 +446,14 @@ export class VehicleController {
     const wheelRenders: WheelRenderState[] = [];
 
     let worstSurface: SurfaceType = 'asphalt';
-    const surfPriority: Record<SurfaceType, number> = { asphalt: 0, curb: 1, gravel: 2, grass: 3 };
+    const surfPriority: Record<SurfaceType, number> = {
+      asphalt: 0,
+      curb: 1,
+      gravel: 2,
+      grass: 3,
+      sand: 4,
+      mud: 5,
+    };
     let totalMz = 0;
     let sumTotalFxBody = 0;
     let sumTotalFyBody = 0;
@@ -431,12 +484,36 @@ export class VehicleController {
       const vyWheel = this.sVel.dot(this.sWheelLeft);
       wheelSpeedsForward[idx] = vxWheel;
 
-      // Track surface grip & rolling drag
+      // Track surface grip, soft-soil sinkage, mud tread clogging & aquaplaning
       const surf = c.groundSample.surface;
-      if (surfPriority[surf] > surfPriority[worstSurface]) worstSurface = surf;
-      const rollingResist = surf === 'gravel' ? 0.34 : surf === 'grass' ? 0.18 : 0.015;
+      const surfProf = SURFACE_PHYSICS_PROFILES[surf];
+      if (c.inContact && surfPriority[surf] > surfPriority[worstSurface]) worstSurface = surf;
 
-      // Solve compliant MF-Tyre forces
+      let liveRutDepth = c.groundSample.rutDepth ?? 0;
+      const localWetness = c.groundSample.wetness ?? 0;
+      const wheelSpeedMag = Math.hypot(vxWheel, vyWheel);
+
+      // Persistent mud tread clogging (packs grooves in mud; centrifuges clean on dry surfaces)
+      if (c.inContact) {
+        this.wheelMudClogs[idx] = stepTireMudClogging(
+          this.wheelMudClogs[idx],
+          surf,
+          localWetness,
+          wheelSpeedMag,
+          Math.abs(this.prevSlipRatios[idx]),
+          dt,
+        );
+      }
+      const mudClog = this.wheelMudClogs[idx];
+
+      // Hydrodynamic aquaplaning grip retention [0.22..1.0] in deep standing puddles at speed
+      const aquaRetention = c.inContact
+        ? computeAquaplaningFactor(wheelSpeedMag, localWetness, liveRutDepth)
+        : 1.0;
+      const effectiveSurfaceGrip =
+        c.groundSample.gripScale * (1 - mudClog * 0.28) * aquaRetention;
+
+      // Solve compliant MF-Tyre forces with surface-specific Pacejka slip curves & braking wedge
       const tireOut = this.tires[idx].solve({
         dt,
         fz: c.fz,
@@ -447,7 +524,8 @@ export class VehicleController {
         camberRad: c.camberRad,
         casterRad: this.params.casterDeg * DEG2RAD,
         sideSign,
-        surfaceGrip: c.groundSample.gripScale,
+        surface: surf,
+        surfaceGrip: effectiveSurfaceGrip,
         baseMu: this.params.tireBaseMu,
         gripMultiplier: this.params.gripMultiplier,
         loadSensitivity: this.params.loadSensitivity,
@@ -458,29 +536,124 @@ export class VehicleController {
         carcassStiffnessScale: this.prevCarcassStiffScales[idx],
       });
 
-      // Rolling resistance opposes forward wheel motion
-      const rollFx = -Math.sign(vxWheel) * Math.min(Math.abs(vxWheel) * 140, c.fz * rollingResist);
-      const fxApplied = tireOut.fx + rollFx;
-      const fyApplied = tireOut.fy;
+      // Live shared rut carving (requires proper wheel movement or active spin; deep on soft surfaces, wear on tarmac)
+      const wheelRimVelMs = this.drivetrain.wheelOmegas[idx] * c.loadedRadiusM;
+      const wheelMovingOrSpinning =
+        wheelSpeedMag > 0.45 || Math.abs(wheelRimVelMs) > 0.55;
+      const isDeformableSurface =
+        surf === 'mud' || surf === 'sand' || surf === 'gravel' || surf === 'grass';
+      const slipMag = Math.hypot(
+        tireOut.kappaRaw,
+        Math.abs(tireOut.alphaEff) * 1.4,
+      );
+      const shouldStampRut =
+        isDeformableSurface || (slipMag > 0.22 && c.fz > 450 && wheelSpeedMag > 0.8);
+      if (
+        c.inContact &&
+        c.fz > 150 &&
+        this.softSurfaceCarve &&
+        wheelMovingOrSpinning &&
+        shouldStampRut
+      ) {
+        const carved = this.softSurfaceCarve({
+          worldX: c.contactPointWorld.x,
+          worldZ: c.contactPointWorld.z,
+          forwardX: this.sWheelFwd.x,
+          forwardZ: this.sWheelFwd.z,
+          surface: surf,
+          fz: c.fz,
+          speedMs: wheelSpeedMag,
+          slipMag,
+          tireWidthM: 0.34,
+          dt,
+          vxWheel,
+          wheelRimVelMs,
+          lateralSlipVelMs: vyWheel,
+          cornerIndex: idx as CornerIndex,
+        });
+        if (carved > liveRutDepth) liveRutDepth = carved;
+      }
+
+      // Nonlinear Bekker-Wong bulldozing, steering plowing drag, and water splash drag
+      const rutBermH = c.groundSample.rutBermHeight ?? 0;
+      const rutGradX = c.groundSample.rutGradX ?? 0;
+      const rutGradZ = c.groundSample.rutGradZ ?? 0;
+      // Project shared world-space rut wall gradient into wheel lateral & longitudinal axes
+      const rutLatSlope = rutGradX * this.sWheelLeft.x + rutGradZ * this.sWheelLeft.z;
+      const rutLongSlope = rutGradX * this.sWheelFwd.x + rutGradZ * this.sWheelFwd.z;
+
+      const sinkNonlinear = Math.pow(Math.max(0, liveRutDepth), 1.22);
+      const steerPlow =
+        surfProf.steerPlowGain *
+        Math.abs(Math.sin(c.steerTotalRad)) *
+        (0.32 + liveRutDepth * 3.8);
+      const splashDrag =
+        localWetness > 0.25 ? localWetness * (surf === 'mud' ? 0.16 : 0.05) * clamp(wheelSpeedMag / 14, 0, 1.5) : 0;
+      const rollingResist =
+        surfProf.baseRollingResist +
+        surfProf.rutBulldozeGain * sinkNonlinear +
+        steerPlow +
+        splashDrag;
+
+      // Rolling resistance & longitudinal rut-wall slope resistance oppose forward motion
+      const rollFx = c.inContact
+        ? -Math.sign(vxWheel) * Math.min(Math.abs(vxWheel) * 180, c.fz * rollingResist)
+        : 0;
+      const rutLongSlopeFx =
+        c.inContact && Math.abs(rutLongSlope) > 0.008
+          ? -c.fz * clamp(rutLongSlope, -0.65, 0.65) * 0.65
+          : 0;
+
+      // Lateral rut-wall tramlining force (pulls tire down-slope into groove) + berm climb resistance
+      const rutWallTramlineFy =
+        c.inContact && Math.abs(rutLatSlope) > 0.008
+          ? -c.fz * clamp(rutLatSlope, -0.75, 0.75) * (0.65 + surfProf.rutLateralGain * 0.24)
+          : 0;
+      const climbingBerm = vyWheel * rutLatSlope > 0 && (rutBermH > 0.004 || liveRutDepth > 0.008);
+      const bermClimbResistFy =
+        c.inContact && climbingBerm
+          ? -Math.sign(vyWheel) *
+            Math.min(
+              Math.abs(vyWheel) * 320,
+              c.fz * (rutBermH * 2.8 + Math.abs(rutLatSlope) * 0.62) * (0.55 + surfProf.rutLateralGain * 0.32),
+            )
+          : 0;
+      const rutLateralDrag =
+        c.inContact && liveRutDepth > 0.01 && surfProf.rutLateralGain > 0
+          ? -Math.sign(vyWheel) * Math.min(Math.abs(vyWheel) * 280, c.fz * liveRutDepth * surfProf.rutLateralGain)
+          : 0;
+
+      // Steering column tramlining torque on front wheels when straddling/dropping into a rut wall
+      const rutTramlineMz =
+        c.inContact && isFront && Math.abs(rutLatSlope) > 0.01
+          ? -rutWallTramlineFy * 0.045
+          : 0;
+
+      const fxApplied = tireOut.fx + rollFx + rutLongSlopeFx;
+      const fyApplied = tireOut.fy + rutLateralDrag + rutWallTramlineFy + bermClimbResistFy;
 
       tireFx[idx] = tireOut.fx;
       tireFy[idx] = fyApplied;
       this.prevSlipRatios[idx] = tireOut.kappaRaw;
-      totalMz += isFront ? tireOut.mz : 0;
+      totalMz += isFront ? tireOut.mz + rutTramlineMz : 0;
 
       // Apply forces at tire contact patch (gives natural pitch dive, squat, roll, yaw!)
-      this.sForceWorld
-        .copy(this.sWheelFwd)
-        .scale(fxApplied)
-        .addScaled(this.sWheelLeft, fyApplied);
-      this.body.addForceAtWorldPoint(this.sForceWorld, c.contactPointWorld);
+      if (c.inContact) {
+        this.sForceWorld
+          .copy(this.sWheelFwd)
+          .scale(fxApplied)
+          .addScaled(this.sWheelLeft, fyApplied);
+        this.body.addForceAtWorldPoint(this.sForceWorld, c.contactPointWorld);
 
-      // Track body-frame accelerations for G-meter
-      sumTotalFxBody += this.sForceWorld.dot(this.body.basisForward);
-      sumTotalFyBody += this.sForceWorld.dot(this.body.basisRight);
+        // Track body-frame accelerations for G-meter
+        sumTotalFxBody += this.sForceWorld.dot(this.body.basisForward);
+        sumTotalFyBody += this.sForceWorld.dot(this.body.basisRight);
+      }
 
-      // Step multi-layer Tire & Brake Thermodynamics
+      // Step multi-layer Tire & Brake Thermodynamics (wet mud & puddles actively cool tread)
       const coldPsi = isFront ? this.params.coldPressureFrontPsi : this.params.coldPressureRearPsi;
+      const effectiveTrackTempC =
+        this.params.trackTempC - localWetness * 14 - (surfProf.coolingFactor - 1.0) * 8;
       const thermoOut = this.thermos[idx].step(dt, {
         fz: c.fz,
         fx: tireOut.fx,
@@ -494,7 +667,7 @@ export class VehicleController {
         sideSign,
         brakePowerWatts: driveOut.brakePowerWatts[idx],
         ambientTempC: this.params.ambientTempC,
-        trackTempC: this.params.trackTempC,
+        trackTempC: effectiveTrackTempC,
         coldPressurePsi: coldPsi,
       });
 
@@ -505,8 +678,16 @@ export class VehicleController {
       this.prevWearMults[idx] = thermoOut.muWear;
       this.prevBrakeFades[idx] = thermoOut.brakeFadeFactor;
 
+      const slipSpeedMs = Math.hypot(tireOut.vsx, tireOut.vsy);
+
       wheelTelems.push({
         id: CORNER_IDS[idx],
+        inContact: c.inContact,
+        worldPos: [
+          c.contactPointWorld.x,
+          c.contactPointWorld.y,
+          c.contactPointWorld.z,
+        ],
         fz: Math.round(c.fz),
         fx: Math.round(tireOut.fx),
         fy: Math.round(tireOut.fy),
@@ -514,6 +695,9 @@ export class VehicleController {
         muEffective: Number(tireOut.muEffective.toFixed(3)),
         slipRatio: Number(tireOut.kappaEff.toFixed(3)),
         slipAngleDeg: Number((tireOut.alphaEff * RAD2DEG).toFixed(2)),
+        slipSpeedMs: Number(slipSpeedMs.toFixed(2)),
+        slipLongMs: Number(tireOut.vsx.toFixed(2)),
+        slipLatMs: Number(tireOut.vsy.toFixed(2)),
         camberDeg: Number((c.camberRad * RAD2DEG).toFixed(2)),
         suspensionCompressionMm: Number((c.compressionM * 1000).toFixed(1)),
         verticalDeflectionMm: Number((c.tireDeflectionM * 1000).toFixed(1)),
@@ -532,6 +716,9 @@ export class VehicleController {
         brakeTempC: Math.round(thermoOut.brakeTempC),
         omegaRadS: Number(this.drivetrain.wheelOmegas[idx].toFixed(1)),
         surface: surf,
+        rutDepthM: Number(liveRutDepth.toFixed(4)),
+        wetness: Number(localWetness.toFixed(2)),
+        mudClog: Number(mudClog.toFixed(2)),
       });
 
       wheelRenders.push({
@@ -559,12 +746,14 @@ export class VehicleController {
       wheelSpeedsForward,
     );
 
-    // 8. Low-speed / parked stiction hold (only on near-flat ground so hill rollbacks stay smooth)
+    // 8. Low-speed / parked stiction hold (only when tires are actually resting on near-flat ground!)
     const centerGroundPre = this.groundQuery(this.body.position.x, this.body.position.z);
     const isParkedHolding =
+      anyWheelInContact &&
       centerGroundPre.normal.y > 0.96 &&
       input.throttle < 0.03 &&
       speedAbs < 0.08 &&
+      Math.abs(this.body.linearVelocity.y) < 0.15 &&
       Math.abs(this.body.angularVelocity.y) < 0.04;
 
     if (isParkedHolding) {
@@ -583,37 +772,35 @@ export class VehicleController {
       }
     }
 
-    // 8.5 Hybrid Soft-Body Crash Hull (10-node deformable cage colliding against walls & editor obstacles)
-    // Collision queries use each node's LIVE DEFORMED local position so the collision shape flows with metal yield.
+    // 8.5 Hybrid 3D Soft-Body Crash Hull (16-node deformable cage colliding against terrain, walls & obstacles)
+    // Collision queries use each node's LIVE DEFORMED local position so the collision shape flows with metal yield,
+    // and body/undertray contacts physically react to & plow deformable surfaces (mud, sand, gravel, grass).
     const softRes = this.softBody.solve(
       dt,
       this.body,
       this.params.damageEnabled,
       this.boundaryQuery,
       this.obstacleQuery,
+      this.groundQuery,
+      this.softSurfaceCarve,
     );
     this.damageLevel = Math.max(this.damageLevel, softRes.damageLevel);
 
     // 9. Integrate 6-DOF RigidBody (no artificial yaw damping — real tire balance governs rotation)
     this.body.integrate(dt);
 
-    // Hard ground safety floor clamp + rollover damping against extreme hill impacts
+    // Deep emergency ground floor clamp (only engages below the 16-node 3D hull/skid-block solver on extreme drops)
     const centerGround = this.groundQuery(this.body.position.x, this.body.position.z);
-    const minCoMY = centerGround.height + 0.34;
+    const minCoMY = centerGround.height + 0.24;
     if (this.body.position.y < minCoMY) {
       this.body.position.y = minCoMY;
       if (this.body.linearVelocity.y < 0) {
-        this.body.linearVelocity.y = Math.max(0, -this.body.linearVelocity.y * 0.12);
+        this.body.linearVelocity.y = Math.max(0, -this.body.linearVelocity.y * 0.14);
       }
-      // Chassis belly/roof scraping friction & roll stabilization
       const scrapeDamp = Math.exp(-4.5 * dt);
       this.body.linearVelocity.x *= scrapeDamp;
       this.body.linearVelocity.z *= scrapeDamp;
-      this.body.angularVelocity.scale(Math.exp(-8.0 * dt));
-    }
-    if (this.body.basisUp.y < 0.35) {
-      // Gently damp chaotic tumbling if flipped on a steep hill
-      this.body.angularVelocity.scale(Math.exp(-4.0 * dt));
+      this.body.angularVelocity.scale(Math.exp(-5.0 * dt));
     }
 
     // 10. Boundary guardrail / hill perimeter collisions -> smooth damped arrest + ImpactEvent
@@ -624,9 +811,9 @@ export class VehicleController {
         this.body.position.x += bc.pushWorldX;
         this.body.position.z += bc.pushWorldZ;
 
-        // Keep chassis cleanly above the hill surface after horizontal pushback
+        // Keep chassis cleanly above ground surface after horizontal pushback (without yanking upside-down cars upward)
         const pushedGround = this.groundQuery(this.body.position.x, this.body.position.z);
-        const pushedMinY = pushedGround.height + this.params.cgHeight;
+        const pushedMinY = pushedGround.height + 0.30;
         if (this.body.position.y < pushedMinY) {
           this.body.position.y = pushedMinY;
         }
@@ -689,6 +876,7 @@ export class VehicleController {
       crashNodes: this.softBody.getNodeStates(),
       telemetry: {
         speedKmh: Math.round(speedAbs * 3.6),
+        speedMs: Number(speedAbs.toFixed(2)),
         rpm: Math.round(driveOut.rpm),
         maxRpm: BMW_M4_GT3_SPEC.redlineRpm,
         gear: driveOut.gear,
@@ -711,6 +899,11 @@ export class VehicleController {
         selfAligningTorqueNm: Number(totalMz.toFixed(1)),
         substepsPerSec: this.lastSubstepsPerSec,
         damageLevel: Number(this.damageLevel.toFixed(2)),
+        boostBar: Number(driveOut.boostBar.toFixed(2)),
+        shiftCutActive: driveOut.shiftCutActive,
+        downshiftBlipActive: driveOut.downshiftBlipActive,
+        backfireIntensity: Number(driveOut.backfireIntensity.toFixed(2)),
+        landingImpactG: Number(this.landingImpactG.toFixed(2)),
         cameraMode: 'chase',
         wheels: wheelTelems as [WheelTelemetry, WheelTelemetry, WheelTelemetry, WheelTelemetry],
       },
@@ -720,6 +913,8 @@ export class VehicleController {
   private createEmptyOutput(): VehicleStepOutput {
     const emptyWheel = (id: CornerId): WheelTelemetry => ({
       id,
+      inContact: false,
+      worldPos: [0, 0, 0],
       fz: 0,
       fx: 0,
       fy: 0,
@@ -727,6 +922,9 @@ export class VehicleController {
       muEffective: 0,
       slipRatio: 0,
       slipAngleDeg: 0,
+      slipSpeedMs: 0,
+      slipLongMs: 0,
+      slipLatMs: 0,
       camberDeg: 0,
       suspensionCompressionMm: 0,
       verticalDeflectionMm: 0,
@@ -741,6 +939,9 @@ export class VehicleController {
       brakeTempC: 40,
       omegaRadS: 0,
       surface: 'asphalt',
+      rutDepthM: 0,
+      wetness: 0,
+      mudClog: 0,
     });
     const emptyRender = (): WheelRenderState => ({
       hubLocalPos: new Vec3(),
@@ -763,6 +964,7 @@ export class VehicleController {
       crashNodes: this.softBody.getNodeStates(),
       telemetry: {
         speedKmh: 0,
+        speedMs: 0,
         rpm: BMW_M4_GT3_SPEC.idleRpm,
         maxRpm: BMW_M4_GT3_SPEC.redlineRpm,
         gear: 1,
@@ -785,6 +987,11 @@ export class VehicleController {
         selfAligningTorqueNm: 0,
         substepsPerSec: PHYSICS_HZ,
         damageLevel: 0,
+        boostBar: 0,
+        shiftCutActive: false,
+        downshiftBlipActive: false,
+        backfireIntensity: 0,
+        landingImpactG: 0,
         cameraMode: 'chase',
         wheels: [emptyWheel('FL'), emptyWheel('FR'), emptyWheel('RL'), emptyWheel('RR')],
       },
